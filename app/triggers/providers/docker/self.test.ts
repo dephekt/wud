@@ -1,9 +1,14 @@
 // @ts-nocheck
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
 import {
     SELF_CONTAINER_ID_ENV,
     SELF_UPDATE_PAYLOAD_ENV,
+    buildDockerOptionsFromPayload,
     buildTemporaryName,
     getSelfContainerId,
+    isRunningInContainer,
     isSelfContainer,
     readSelfUpdatePayload,
     runSelfUpdate,
@@ -155,8 +160,141 @@ describe('getSelfContainerId', () => {
             () => {
                 throw new Error('ENOENT');
             },
+            () => {
+                throw new Error('ENOENT');
+            },
         );
         expect(id).toBeUndefined();
+    });
+
+    test('should resolve container id from Podman overlay-containers mountinfo', async () => {
+        const id = await getSelfContainerId(
+            dockerApiWithContainers({}),
+            log,
+            {},
+            () =>
+                `123 120 0:42 / / var/lib/containers/storage/overlay-containers/${FULL_ID}/userdata/hosts rw`,
+            () => '0::/',
+        );
+        expect(id).toEqual(FULL_ID);
+    });
+
+    test('should resolve container id from cgroup v1 docker path', async () => {
+        const id = await getSelfContainerId(
+            dockerApiWithContainers({}),
+            log,
+            {},
+            () => 'no match',
+            () => `12:memory:/docker/${FULL_ID}\n11:cpu:/docker/${FULL_ID}`,
+        );
+        expect(id).toEqual(FULL_ID);
+    });
+
+    test('should resolve container id from cgroup v2 systemd docker scope', async () => {
+        const id = await getSelfContainerId(
+            dockerApiWithContainers({}),
+            log,
+            {},
+            () => 'no match',
+            () => `0::/system.slice/docker-${FULL_ID}.scope\n`,
+        );
+        expect(id).toEqual(FULL_ID);
+    });
+
+    test('should resolve container id from Podman libpod cgroup scope', async () => {
+        const id = await getSelfContainerId(
+            dockerApiWithContainers({}),
+            log,
+            {},
+            () => 'no match',
+            () =>
+                `0::/user.slice/user-1000.slice/user@1000.service/user.slice/libpod-${FULL_ID}.scope/container\n`,
+        );
+        expect(id).toEqual(FULL_ID);
+    });
+
+    test('should resolve container id from Kubernetes cri-containerd cgroup scope', async () => {
+        const id = await getSelfContainerId(
+            dockerApiWithContainers({}),
+            log,
+            {},
+            () => 'no match',
+            () =>
+                `0::/kubepods.slice/kubepods-burstable.slice/cri-containerd-${FULL_ID}.scope\n`,
+        );
+        expect(id).toEqual(FULL_ID);
+    });
+});
+
+describe('isRunningInContainer', () => {
+    test('returns true when /.dockerenv exists', () => {
+        expect(
+            isRunningInContainer(
+                (p) => p === '/.dockerenv',
+                () => '',
+                () => '',
+            ),
+        ).toBe(true);
+    });
+
+    test('returns true when /run/.containerenv exists (Podman)', () => {
+        expect(
+            isRunningInContainer(
+                (p) => p === '/run/.containerenv',
+                () => '',
+                () => '',
+            ),
+        ).toBe(true);
+    });
+
+    test('returns true when /proc/self/cgroup contains container markers', () => {
+        expect(
+            isRunningInContainer(
+                () => false,
+                () => `0::/system.slice/libpod-${FULL_ID}.scope`,
+                () => '',
+            ),
+        ).toBe(true);
+    });
+
+    test('returns true when /proc/self/mountinfo contains container mount paths', () => {
+        expect(
+            isRunningInContainer(
+                () => false,
+                () => '0::/',
+                () => mountInfoWithId(FULL_ID),
+            ),
+        ).toBe(true);
+    });
+
+    test('returns false on bare metal when no container indicators exist', () => {
+        expect(
+            isRunningInContainer(
+                () => false,
+                () => '0::/user.slice/user-1000.slice/session-1.scope',
+                () => '29 1 8:1 / / rw - ext4 /dev/sda1 rw',
+            ),
+        ).toBe(false);
+    });
+
+    test('returns false safely when proc files throw', () => {
+        expect(
+            isRunningInContainer(
+                () => {
+                    throw new Error('EACCES');
+                },
+                () => {
+                    throw new Error('ENOENT');
+                },
+                () => {
+                    throw new Error('ENOENT');
+                },
+            ),
+        ).toBe(false);
+    });
+
+    test('evaluates default filesystem readers without throwing', () => {
+        expect(typeof isRunningInContainer()).toBe('boolean');
     });
 });
 
@@ -181,6 +319,10 @@ describe('isSelfContainer', () => {
 
     test('should not match when the self id is unknown', () => {
         expect(isSelfContainer(FULL_ID, undefined)).toBe(false);
+    });
+
+    test('should not match when containerId is undefined', () => {
+        expect(isSelfContainer(undefined, FULL_ID)).toBe(false);
     });
 });
 
@@ -420,6 +562,228 @@ describe('runSelfUpdate', () => {
             runSelfUpdate(payload, dockerApi, log),
         ).resolves.toBeUndefined();
         expect(calls).toContain('remove-old');
+    });
+
+    test('should fall back to sequential network attachment when multi-network create fails', async () => {
+        const { dockerApi, oldContainer, newContainer, calls } =
+            buildSelfUpdateMocks();
+        const connectCalls = [];
+        dockerApi.getNetwork = jest.fn((networkName) => ({
+            connect: jest.fn((connectPayload) => {
+                connectCalls.push({ networkName, connectPayload });
+                return Promise.resolve();
+            }),
+        }));
+        dockerApi.createContainer = jest
+            .fn()
+            .mockRejectedValueOnce(
+                new Error(
+                    'Container cannot be connected to network endpoints: net_a, net_b',
+                ),
+            )
+            .mockResolvedValueOnce({ ...newContainer, id: 'new-temp-id' });
+
+        const multiNetPayload = {
+            ...payload,
+            createOptions: {
+                ...payload.createOptions,
+                HostConfig: { NetworkMode: 'net_a' },
+                NetworkingConfig: {
+                    EndpointsConfig: {
+                        net_a: { Aliases: ['wud'] },
+                        net_b: { Aliases: ['wud-b'] },
+                    },
+                },
+            },
+        };
+
+        await expect(
+            runSelfUpdate(multiNetPayload, dockerApi, log),
+        ).resolves.toBeUndefined();
+
+        expect(dockerApi.createContainer).toHaveBeenCalledTimes(2);
+        expect(
+            Object.keys(
+                dockerApi.createContainer.mock.calls[1][0].NetworkingConfig
+                    .EndpointsConfig,
+            ),
+        ).toEqual(['net_a']);
+        expect(connectCalls).toEqual([
+            {
+                networkName: 'net_b',
+                connectPayload: {
+                    Container: 'new-temp-id',
+                    EndpointConfig: { Aliases: ['wud-b'] },
+                },
+            },
+        ]);
+        expect(calls).toEqual([
+            'stop-old',
+            'start-new',
+            'remove-old',
+            'rename-new',
+        ]);
+        expect(oldContainer.stop).toHaveBeenCalledTimes(1);
+    });
+
+    test('should not use multi-network fallback when multinetworkfallback is false', async () => {
+        const { dockerApi, oldContainer } = buildSelfUpdateMocks();
+        dockerApi.createContainer = jest
+            .fn()
+            .mockRejectedValueOnce(
+                new Error(
+                    'Container cannot be connected to network endpoints: net_a, net_b',
+                ),
+            );
+
+        await expect(
+            runSelfUpdate(
+                {
+                    ...payload,
+                    multinetworkfallback: false,
+                    createOptions: {
+                        ...payload.createOptions,
+                        NetworkingConfig: {
+                            EndpointsConfig: { net_a: {}, net_b: {} },
+                        },
+                    },
+                },
+                dockerApi,
+                log,
+            ),
+        ).rejects.toThrow('cannot be connected to network endpoints');
+
+        expect(dockerApi.createContainer).toHaveBeenCalledTimes(1);
+        expect(oldContainer.stop).not.toHaveBeenCalled();
+    });
+
+    test('should clean up partially created container if secondary network connect fails', async () => {
+        const { dockerApi, oldContainer, newContainer } =
+            buildSelfUpdateMocks();
+        dockerApi.getNetwork = jest.fn(() => ({
+            connect: jest.fn().mockRejectedValue(new Error('connect boom')),
+        }));
+        dockerApi.createContainer = jest
+            .fn()
+            .mockRejectedValueOnce(
+                new Error(
+                    'Container cannot be connected to network endpoints: net_a, net_b',
+                ),
+            )
+            .mockResolvedValueOnce({ ...newContainer, id: 'partial-id' });
+
+        await expect(
+            runSelfUpdate(
+                {
+                    ...payload,
+                    createOptions: {
+                        ...payload.createOptions,
+                        HostConfig: { NetworkMode: 'net_a' },
+                        NetworkingConfig: {
+                            EndpointsConfig: { net_a: {}, net_b: {} },
+                        },
+                    },
+                },
+                dockerApi,
+                log,
+            ),
+        ).rejects.toThrow('connect boom');
+
+        expect(newContainer.remove).toHaveBeenCalledWith({ force: true });
+        expect(oldContainer.stop).not.toHaveBeenCalled();
+    });
+});
+
+describe('buildDockerOptionsFromPayload', () => {
+    test('returns socketPath options when only socketPath is set', () => {
+        expect(
+            buildDockerOptionsFromPayload({
+                containerId: FULL_ID,
+                createOptions: { Image: 'getwud/wud:latest' },
+                socketPath: '/var/run/docker.sock',
+                healthTimeoutMs: 5000,
+            }),
+        ).toEqual({ socketPath: '/var/run/docker.sock' });
+    });
+
+    test('returns host options without port or socketPath when host is set alone', () => {
+        expect(
+            buildDockerOptionsFromPayload({
+                containerId: FULL_ID,
+                createOptions: { Image: 'getwud/wud:latest' },
+                host: 'socket-proxy',
+                healthTimeoutMs: 5000,
+            }),
+        ).toEqual({ host: 'socket-proxy' });
+    });
+
+    test('reads mTLS files when host, port, and TLS cert paths are set and ignores socketPath', () => {
+        const readFile = jest.fn((filePath) => Buffer.from(`pem:${filePath}`));
+        const options = buildDockerOptionsFromPayload(
+            {
+                containerId: FULL_ID,
+                createOptions: { Image: 'getwud/wud:latest' },
+                socketPath: '/var/run/docker.sock',
+                host: 'docker-tls.local',
+                port: 2376,
+                cafile: '/certs/ca.pem',
+                certfile: '/certs/cert.pem',
+                keyfile: '/certs/key.pem',
+                healthTimeoutMs: 5000,
+            },
+            readFile,
+        );
+
+        expect(options).toEqual({
+            host: 'docker-tls.local',
+            port: 2376,
+            ca: Buffer.from('pem:/certs/ca.pem'),
+            cert: Buffer.from('pem:/certs/cert.pem'),
+            key: Buffer.from('pem:/certs/key.pem'),
+        });
+        expect(options).not.toHaveProperty('socketPath');
+        expect(readFile).toHaveBeenCalledTimes(3);
+    });
+
+    test('reads TLS files using default fs.readFileSync and throws when missing', () => {
+        const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wud-self-'));
+        const caPath = path.join(tempDir, 'ca.pem');
+        fs.writeFileSync(caPath, 'CA-DATA');
+        try {
+            const options = buildDockerOptionsFromPayload({
+                containerId: FULL_ID,
+                createOptions: { Image: 'getwud/wud:latest' },
+                host: 'docker-tls.local',
+                port: 2376,
+                cafile: caPath,
+                healthTimeoutMs: 5000,
+            });
+            expect(options.ca).toEqual(Buffer.from('CA-DATA'));
+        } finally {
+            fs.rmSync(tempDir, { recursive: true, force: true });
+        }
+
+        expect(() =>
+            buildDockerOptionsFromPayload({
+                containerId: FULL_ID,
+                createOptions: { Image: 'getwud/wud:latest' },
+                host: 'docker-tls.local',
+                cafile: '/non-existent/ca.pem',
+                healthTimeoutMs: 5000,
+            }),
+        ).toThrow();
+    });
+
+    test('throws when both host and socketPath are missing', () => {
+        expect(() =>
+            buildDockerOptionsFromPayload({
+                containerId: FULL_ID,
+                createOptions: { Image: 'getwud/wud:latest' },
+                healthTimeoutMs: 5000,
+            }),
+        ).toThrow(
+            'Invalid self-update payload: missing both host and socketPath',
+        );
     });
 });
 

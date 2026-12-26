@@ -169,6 +169,22 @@ export const migrations: Migration[] = [
             `CREATE UNIQUE INDEX IF NOT EXISTS idx_users_oidc_identity ON users (oidc_issuer, oidc_subject) WHERE oidc_issuer IS NOT NULL AND oidc_subject IS NOT NULL;`,
         ],
     },
+    {
+        id: 9,
+        name: '0009_result_preloaded',
+        sql: [
+            `ALTER TABLE container_results_history ADD COLUMN preloaded INTEGER;`,
+        ],
+    },
+    {
+        id: 10,
+        name: '0010_cooldown_from_detection',
+        sql: [
+            `ALTER TABLE containers ADD COLUMN delay_from TEXT;`,
+            `ALTER TABLE container_results_history ADD COLUMN detected_at TEXT;`,
+            `UPDATE container_results_history SET detected_at = strftime('%Y-%m-%dT%H:%M:%fZ', checked_at) WHERE detected_at IS NULL AND checked_at IS NOT NULL;`,
+        ],
+    },
 ];
 
 export function runMigrations(sqlite: Database.Database) {

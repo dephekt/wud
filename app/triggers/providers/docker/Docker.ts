@@ -8,7 +8,17 @@ import { getUpstreamRefusalReason } from '../upstream';
 import { Docker as DockerWatcher } from '../../../watchers/providers/docker/Docker';
 import Registry from '../../../registries/Registry';
 import { Logger } from 'pino';
-import { HookManager, hookSchema, Hook } from '../../hooks/HookManager';
+import {
+    HookManager,
+    hookSchema,
+    Hook,
+    HookContext,
+} from '../../hooks/HookManager';
+import {
+    extractImageLabels,
+    filterSensitiveLabels,
+    verifyContainerLabelsLive,
+} from '../../../watchers/providers/docker/labelSanitizer';
 import {
     SELF_UPDATE_HELPER_NAME,
     SELF_UPDATE_PAYLOAD_ENV,
@@ -16,6 +26,21 @@ import {
     getSelfContainerId,
     isSelfContainer,
 } from './self';
+import {
+    buildHelperNetworkAndHostConfig,
+    buildMultiNetworkFallbackPlan,
+    createContainerWithMultiNetworkFallback,
+    getEndpointIPv4Address,
+    isDockerGeneratedMacAddress,
+    resolveTlsCertBinds,
+    sanitizeEndpointConfig,
+    shouldForwardMacAddress,
+} from './network';
+export {
+    getEndpointIPv4Address,
+    isDockerGeneratedMacAddress,
+    shouldForwardMacAddress,
+} from './network';
 import {
     RollbackConfig,
     SwapOutcome,
@@ -29,6 +54,14 @@ const MAX_PULL_RETRY_AFTER_MS = 60000;
 
 const RATE_LIMIT_MESSAGE = /toomanyrequests|too many requests|HTTP code 429/i;
 const RETRY_AFTER_MESSAGE = /retry-after:\s*([\d.]+)\s*(µs|us|ms|s)?/i;
+
+const inFlightImagePreloads = new Map<string, Promise<void>>();
+
+export interface PreloadTarget {
+    imageFullName: string;
+    fallbackIndexImageFullName?: string;
+    canInspectLocally: boolean;
+}
 
 /**
  * Whether a pull failed because the registry rate limited it. The daemon reports this
@@ -154,7 +187,9 @@ export function reconcileEnv(
 /**
  * Reconcile container Labels against old and new image Labels.
  * User overrides (labels added or changed in container compared to old image)
- * are overlaid on top of new image default labels.
+ * are overlaid on top of non-sensitive new image default labels.
+ * Sensitive WUD/orchestrator labels from the new image are stripped so recreating
+ * a container never promotes image-baked control labels into container overrides.
  */
 export function reconcileLabels(
     containerLabels?: Record<string, string>,
@@ -163,7 +198,7 @@ export function reconcileLabels(
 ): Record<string, string> {
     const currentLabels = containerLabels || {};
     const oldLabels = oldImageLabels || {};
-    const newLabels = newImageLabels || {};
+    const safeNewLabels = filterSensitiveLabels(newImageLabels);
 
     const userOverrides: Record<string, string> = {};
     for (const [key, value] of Object.entries(currentLabels)) {
@@ -176,7 +211,7 @@ export function reconcileLabels(
     }
 
     return {
-        ...newLabels,
+        ...safeNewLabels,
         ...userOverrides,
     };
 }
@@ -316,66 +351,6 @@ export function reconcileHealthcheck(
     return reconciledHealthcheck;
 }
 
-/**
- * Return the IPv4 address of an endpoint as reported by inspect (live address first, then the IPAM request).
- */
-export function getEndpointIPv4Address(
-    endpointConfig?: Dockerode.EndpointSettings | null,
-): string | undefined {
-    if (!endpointConfig) {
-        return undefined;
-    }
-    return (
-        endpointConfig.IPAddress ||
-        endpointConfig.IPAMConfig?.IPv4Address ||
-        undefined
-    );
-}
-
-/**
- * Tell whether a MAC address is the one Docker derives from an IPv4 address (02:42:<ip as 4 hex bytes>).
- *
- * Docker generates the MAC of every bridge/macvlan/ipvlan endpoint from the IPv4 address it assigns,
- * so a MAC equal to that derivation was not chosen by the user: it belongs to the address, not to the
- * container. Returns false when either value is missing or malformed (unknown => keep whatever is there).
- */
-export function isDockerGeneratedMacAddress(
-    macAddress?: string | null,
-    ipv4Address?: string | null,
-): boolean {
-    if (!macAddress || !ipv4Address) {
-        return false;
-    }
-    const octets = ipv4Address.trim().split('.');
-    if (
-        octets.length !== 4 ||
-        octets.some((octet) => !/^\d{1,3}$/.test(octet) || Number(octet) > 255)
-    ) {
-        return false;
-    }
-    const derived = `02:42:${octets
-        .map((octet) => Number(octet).toString(16).padStart(2, '0'))
-        .join(':')}`;
-    return macAddress.trim().toLowerCase() === derived;
-}
-
-/**
- * Forward a MAC address only if the user configured it.
- *
- * When recreating a container, the replacement gets a fresh IP (the current container still holds its address
- * while the new one is created), so forwarding the current, Docker-generated MAC pins the new container to a MAC
- * that belongs to another address. Whichever container is later assigned that address derives the same MAC and
- * the two then share it on the bridge, which misdelivers frames ("No route to host", 502s). See #1461.
- */
-export function shouldForwardMacAddress(
-    macAddress?: string | null,
-    ipv4Address?: string | null,
-): boolean {
-    return (
-        !!macAddress && !isDockerGeneratedMacAddress(macAddress, ipv4Address)
-    );
-}
-
 export interface DockerProgressDetail {
     current?: number;
     total?: number;
@@ -495,6 +470,8 @@ export interface DockerConfiguration extends TriggerConfiguration {
     selfupdate?: boolean;
     selfupdatetimeout?: number;
     hooks?: Hook[];
+    allowlabelhooks?: boolean;
+    allowcrosscontainerhooks?: boolean;
     rollback?: boolean;
     rollbackwindow?: number;
     rollbackinterval?: number;
@@ -519,6 +496,12 @@ export interface PerformUpdateOptions {
     runHooks?: boolean;
     /** Emit container update lifecycle events (defaults to true). */
     emitEvents?: boolean;
+    /** Recreate the container with its current image without update/pull/prune steps. */
+    recreateOnly?: boolean;
+    /** Resolve an updated HostConfig.NetworkMode before recreating the container. */
+    resolveNetworkMode?: () => Promise<string | undefined>;
+    /** Emit container rollback event and warnings (defaults to true). */
+    emitRollback?: boolean;
 }
 
 /**
@@ -544,6 +527,8 @@ class Docker extends Trigger {
             selfupdate: this.joi.boolean().default(false),
             selfupdatetimeout: this.joi.number().default(120_000),
             hooks: this.joi.array().items(hookSchema).optional(),
+            allowlabelhooks: this.joi.boolean().default(true),
+            allowcrosscontainerhooks: this.joi.boolean().default(false),
             rollback: this.joi.boolean().default(false),
             rollbackwindow: this.joi.number().integer().min(1).default(300_000),
             rollbackinterval: this.joi
@@ -553,6 +538,28 @@ class Docker extends Trigger {
                 .default(10_000),
             rollbackgrace: this.joi.number().integer().min(1).default(10_000),
         });
+    }
+
+    /**
+     * Build a hardened HookContext carrying provenance verification status,
+     * self-container ID, and trigger hook policy flags.
+     */
+    protected buildHookContext(
+        dockerApi: Dockerode | undefined,
+        log: Logger,
+        labelProvenanceVerified: boolean,
+        selfContainerId?: string,
+    ): HookContext {
+        return {
+            triggerName: this.name,
+            dockerApi,
+            log,
+            selfContainerId,
+            labelProvenanceVerified,
+            allowLabelHooks: this.configuration.allowlabelhooks !== false,
+            allowCrossContainerHooks:
+                this.configuration.allowcrosscontainerhooks === true,
+        };
     }
 
     /**
@@ -989,46 +996,7 @@ class Docker extends Trigger {
         endpointConfig: Dockerode.EndpointSettings | undefined,
         currentContainerId: string | undefined,
     ) {
-        if (!endpointConfig) {
-            return {};
-        }
-        const sanitized: Dockerode.EndpointSettings = {};
-
-        if (endpointConfig.IPAMConfig) {
-            sanitized.IPAMConfig = endpointConfig.IPAMConfig;
-        }
-        if (endpointConfig.Links && endpointConfig.Links.length > 0) {
-            sanitized.Links = endpointConfig.Links;
-        }
-        if (endpointConfig.DriverOpts) {
-            sanitized.DriverOpts = endpointConfig.DriverOpts;
-        }
-        // Only a user-configured MAC is reusable; a Docker-generated one belongs to the old IP (#1461)
-        if (
-            shouldForwardMacAddress(
-                endpointConfig.MacAddress,
-                getEndpointIPv4Address(endpointConfig),
-            )
-        ) {
-            sanitized.MacAddress = endpointConfig.MacAddress;
-        }
-        const linkLocalIPs = (endpointConfig as any).LinkLocalIPs;
-        if (linkLocalIPs && linkLocalIPs.length) {
-            (sanitized as any).LinkLocalIPs = linkLocalIPs;
-        }
-        if (endpointConfig.Aliases && endpointConfig.Aliases.length > 0) {
-            sanitized.Aliases = endpointConfig.Aliases.filter(
-                (alias: string) =>
-                    !(
-                        alias &&
-                        ((currentContainerId &&
-                            currentContainerId.startsWith(alias)) ||
-                            /^[a-f0-9]{12,64}$/i.test(alias))
-                    ),
-            );
-        }
-
-        return sanitized;
+        return sanitizeEndpointConfig(endpointConfig, currentContainerId);
     }
 
     /**
@@ -1038,40 +1006,10 @@ class Docker extends Trigger {
         containerToCreate: Dockerode.ContainerCreateOptions,
         currentContainerId: string | undefined,
     ) {
-        const endpointsConfig =
-            containerToCreate?.NetworkingConfig?.EndpointsConfig;
-        if (!endpointsConfig) {
-            return null;
-        }
-        const networkNames = Object.keys(endpointsConfig);
-        if (networkNames.length <= 1) {
-            return null;
-        }
-
-        const sanitizedEndpoints: Record<string, Dockerode.EndpointSettings> =
-            {};
-        networkNames.forEach((networkName) => {
-            sanitizedEndpoints[networkName] = this.sanitizeEndpointConfig(
-                endpointsConfig[networkName],
-                currentContainerId,
-            );
-        });
-
-        const networkMode = containerToCreate?.HostConfig?.NetworkMode;
-        const primaryNetwork = sanitizedEndpoints[networkMode]
-            ? networkMode
-            : networkNames[0];
-
-        return {
-            primaryNetwork,
-            primaryEndpointConfig: sanitizedEndpoints[primaryNetwork],
-            secondaryNetworks: networkNames
-                .filter((networkName) => networkName !== primaryNetwork)
-                .map((networkName) => ({
-                    networkName,
-                    endpointConfig: sanitizedEndpoints[networkName],
-                })),
-        };
+        return buildMultiNetworkFallbackPlan(
+            containerToCreate,
+            currentContainerId,
+        );
     }
 
     /**
@@ -1085,88 +1023,24 @@ class Docker extends Trigger {
         containerName: string,
         logContainer: Logger,
     ): Promise<Dockerode.Container> {
-        try {
-            return await this.createContainer(
-                dockerApi,
-                containerToCreate,
-                containerName,
-                logContainer,
-            );
-        } catch (createError: any) {
-            if (
-                this.configuration.multinetworkfallback !== true ||
-                !(
-                    createError instanceof Error &&
-                    createError.message
-                        .toLowerCase()
-                        .includes('cannot be connected to network endpoints')
-                )
-            ) {
-                throw createError;
-            }
-
-            logContainer.info(
-                `create-primary: failed for ${containerName} on multiple networks, trying fallback with sequential network attach...`,
-            );
-            const fallbackPlan = this.buildMultiNetworkFallbackPlan(
-                containerToCreate,
-                currentContainerSpec?.Id,
-            );
-            if (!fallbackPlan) {
-                throw createError;
-            }
-
-            logContainer.warn(
-                `create-primary: retry create for ${containerName} on network ${fallbackPlan.primaryNetwork} after multi-network create failure`,
-            );
-
-            const containerToCreatePrimary = {
-                ...containerToCreate,
-                NetworkingConfig: {
-                    EndpointsConfig: {
-                        [fallbackPlan.primaryNetwork]:
-                            fallbackPlan.primaryEndpointConfig,
-                    },
-                },
-            };
-
-            let newContainer: Dockerode.Container;
-            try {
-                newContainer = await this.createContainer(
-                    dockerApi,
-                    containerToCreatePrimary,
-                    containerName,
-                    logContainer,
-                );
-            } catch (primaryCreateError: any) {
-                logContainer.warn(
-                    `create-primary: failed for ${containerName} (${primaryCreateError.message})`,
-                );
-                throw primaryCreateError;
-            }
-
-            const newContainerIdOrName = newContainer.id || containerName;
-            for (const secondaryNetwork of fallbackPlan.secondaryNetworks) {
-                const { networkName, endpointConfig } = secondaryNetwork;
-                logContainer.info(
-                    `connect-secondary:${networkName}: attach ${containerName}`,
-                );
-                try {
-                    const network = dockerApi.getNetwork(networkName);
-                    await network.connect({
-                        Container: newContainerIdOrName,
-                        EndpointConfig: endpointConfig,
-                    });
-                } catch (connectError: any) {
-                    logContainer.warn(
-                        `connect-secondary:${networkName}: failed for ${containerName} (${connectError.message})`,
-                    );
-                    throw connectError;
-                }
-            }
-
-            return newContainer;
-        }
+        return createContainerWithMultiNetworkFallback(
+            dockerApi,
+            containerToCreate,
+            currentContainerSpec,
+            containerName,
+            logContainer,
+            {
+                multinetworkfallback:
+                    this.configuration.multinetworkfallback === true,
+                createContainer: (createOptions) =>
+                    this.createContainer(
+                        dockerApi,
+                        createOptions,
+                        containerName,
+                        logContainer,
+                    ),
+            },
+        );
     }
 
     /**
@@ -1221,6 +1095,13 @@ class Docker extends Trigger {
     ): string {
         if (!image) {
             return '';
+        }
+        if (image.startsWith('sha256:')) {
+            return image;
+        }
+
+        if (/^sha256:/i.test(image) || /^[a-f0-9]{64}$/i.test(image)) {
+            return image;
         }
 
         // 1. If inspect spec of the pulled image is available, look for a matching RepoTag
@@ -1310,7 +1191,9 @@ class Docker extends Trigger {
             ...currentContainer.Config,
             name: containerName,
             Image: fullyQualifiedImage,
-            HostConfig: currentContainer.HostConfig,
+            HostConfig: currentContainer.HostConfig
+                ? { ...currentContainer.HostConfig }
+                : undefined,
             NetworkingConfig: {
                 EndpointsConfig: currentContainer.NetworkSettings?.Networks,
             },
@@ -1324,8 +1207,8 @@ class Docker extends Trigger {
             );
             containerClone.Labels = reconcileLabels(
                 currentContainer.Config?.Labels,
-                oldImageSpec.Config?.Labels,
-                newImageSpec.Config?.Labels,
+                extractImageLabels(oldImageSpec),
+                extractImageLabels(newImageSpec),
             );
             const reconciledCmd = reconcileCmd(
                 currentContainer.Config?.Cmd,
@@ -1357,6 +1240,12 @@ class Docker extends Trigger {
             } else {
                 delete containerClone.Healthcheck;
             }
+        } else if (currentContainer.Config?.Labels) {
+            // Fail closed when old or new image specs cannot be inspected:
+            // never copy unverified sensitive labels onto the recreated container.
+            containerClone.Labels = filterSensitiveLabels(
+                currentContainer.Config.Labels,
+            );
         }
 
         if (
@@ -1469,19 +1358,70 @@ class Docker extends Trigger {
         containerToCreate: Dockerode.ContainerCreateOptions,
         logContainer: Logger,
     ): Promise<void> {
-        const socketPath = watcher.configuration.socket;
-        if (!socketPath || watcher.configuration.host) {
+        const {
+            socket: socketPath,
+            host,
+            port,
+            cafile,
+            certfile,
+            keyfile,
+        } = watcher.configuration;
+        if (!host && !socketPath) {
             throw new Error(
-                'Self-update is only supported when the watcher talks to Docker over a socket',
+                'Self-update requires either a Docker socket or host configuration on the watcher',
             );
         }
 
         const payload: SelfUpdatePayload = {
             containerId: currentContainerSpec.Id,
             createOptions: containerToCreate,
-            socketPath: '/var/run/docker.sock',
+            multinetworkfallback:
+                this.configuration.multinetworkfallback !== false,
             healthTimeoutMs: this.configuration.selfupdatetimeout,
         };
+
+        let helperHostConfig: Dockerode.HostConfig;
+        let helperNetworkingConfig:
+            { EndpointsConfig: Dockerode.EndpointsConfig } | undefined;
+
+        if (host) {
+            payload.host = host;
+            if (port !== undefined) {
+                payload.port = port;
+            }
+            if (cafile) {
+                payload.cafile = cafile;
+            }
+            if (certfile) {
+                payload.certfile = certfile;
+            }
+            if (keyfile) {
+                payload.keyfile = keyfile;
+            }
+
+            const tlsBinds = resolveTlsCertBinds(
+                currentContainerSpec,
+                { cafile, certfile, keyfile },
+                logContainer,
+            );
+            const networkAndHostConfig = buildHelperNetworkAndHostConfig(
+                currentContainerSpec,
+                {
+                    AutoRemove: false,
+                    RestartPolicy: { Name: 'no' },
+                    ...(tlsBinds.length > 0 ? { Binds: tlsBinds } : {}),
+                },
+            );
+            helperHostConfig = networkAndHostConfig.HostConfig;
+            helperNetworkingConfig = networkAndHostConfig.NetworkingConfig;
+        } else {
+            payload.socketPath = '/var/run/docker.sock';
+            helperHostConfig = {
+                AutoRemove: false,
+                Binds: [`${socketPath}:/var/run/docker.sock`],
+                RestartPolicy: { Name: 'no' },
+            };
+        }
 
         // A fixed name, plus removing the previous helper first, keeps exactly
         // one helper container around. It is deliberately not auto-removed: if
@@ -1501,7 +1441,7 @@ class Docker extends Trigger {
             `Delegating the self-update to helper container ${helperName}`,
         );
 
-        const helper = await dockerApi.createContainer({
+        const helperCreateOptions: Dockerode.ContainerCreateOptions = {
             name: helperName,
             Image: currentContainerSpec.Image,
             Labels: { 'wud.watch': 'false' },
@@ -1509,12 +1449,19 @@ class Docker extends Trigger {
             // The helper does not serve HTTP, so the image healthcheck (which
             // curls the API) would only ever mark it unhealthy.
             Healthcheck: { Test: ['NONE'] },
-            HostConfig: {
-                AutoRemove: false,
-                Binds: [`${socketPath}:/var/run/docker.sock`],
-                RestartPolicy: { Name: 'no' },
-            },
-        });
+            HostConfig: helperHostConfig,
+            ...(helperNetworkingConfig
+                ? { NetworkingConfig: helperNetworkingConfig }
+                : {}),
+        };
+
+        const helper = await this.createContainerWithMultiNetworkFallback(
+            dockerApi,
+            helperCreateOptions,
+            currentContainerSpec,
+            helperName,
+            logContainer,
+        );
 
         await helper.start();
         logContainer.info(
@@ -1570,7 +1517,7 @@ class Docker extends Trigger {
      */
     async replaceWithHealthGate(
         dockerApi: Dockerode,
-        registry: Registry,
+        registry: Registry | undefined,
         container: Container,
         currentContainer: Dockerode.Container,
         currentContainerSpec: Dockerode.ContainerInspectInfo,
@@ -1593,6 +1540,7 @@ class Docker extends Trigger {
             archive: true,
             keepArchive: opts.keepArchive,
             gateHealth: opts.gateHealth,
+            emitRollback: opts.emitRollback,
             createNewContainer: (options) =>
                 this.createContainerWithMultiNetworkFallback(
                     dockerApi,
@@ -1605,29 +1553,33 @@ class Docker extends Trigger {
         });
 
         if (outcome.rolledBack) {
-            logContainer.warn(
-                `Container ${containerName} rolled back to the previous image (reason: ${outcome.reason}, status: ${outcome.status})`,
-            );
-            const rollbackReport: RollbackReport = {
-                scope: 'container',
-                container,
-                oldImageRef: currentContainerSpec.Image,
-                newImageRef: containerToCreate.Image,
-                reason: outcome.reason,
-                durationMs: outcome.durationMs,
-                status: outcome.status,
-                error: outcome.error,
-                archiveName: outcome.archiveName,
-            };
-            event.emitContainerRollback(rollbackReport);
+            if (opts.emitRollback !== false) {
+                logContainer.warn(
+                    `Container ${containerName} rolled back to the previous image (reason: ${outcome.reason}, status: ${outcome.status})`,
+                );
+                const rollbackReport: RollbackReport = {
+                    scope: 'container',
+                    container,
+                    oldImageRef: currentContainerSpec.Image,
+                    newImageRef: containerToCreate.Image,
+                    reason: outcome.reason,
+                    durationMs: outcome.durationMs,
+                    status: outcome.status,
+                    error: outcome.error,
+                    archiveName: outcome.archiveName,
+                };
+                event.emitContainerRollback(rollbackReport);
+            }
             return outcome;
         }
 
         // Healthy verdict: deferred prune can now run.
         if (
+            opts.recreateOnly !== true &&
             opts.deferPrune === true &&
             opts.keepArchive !== true &&
-            this.configuration.prune
+            this.configuration.prune &&
+            registry
         ) {
             await this.pruneImages(
                 dockerApi,
@@ -1706,23 +1658,26 @@ class Docker extends Trigger {
     ): Promise<SwapOutcome | undefined> {
         // Child logger for the container to process
         const logContainer = this.log.child({ container: fullName(container) });
+        const recreateOnly = opts.recreateOnly === true;
 
-        if (!container.updateAvailable) {
-            logContainer.info(
-                `No update available for container ${fullName(container)} => skip trigger`,
-            );
-            return undefined;
-        }
+        if (!recreateOnly) {
+            if (!container.updateAvailable) {
+                logContainer.info(
+                    `No update available for container ${fullName(container)} => skip trigger`,
+                );
+                return undefined;
+            }
 
-        if (!this.hasResolvableUpdate(container)) {
-            const candidateTag =
-                container.updateKind?.remoteValue ??
-                container.result?.tag ??
-                'null';
-            logContainer.info(
-                `No resolvable update for container ${fullName(container)} (newTag: ${candidateTag}) => skip trigger`,
-            );
-            return undefined;
+            if (!this.hasResolvableUpdate(container)) {
+                const candidateTag =
+                    container.updateKind?.remoteValue ??
+                    container.result?.tag ??
+                    'null';
+                logContainer.info(
+                    `No resolvable update for container ${fullName(container)} (newTag: ${candidateTag}) => skip trigger`,
+                );
+                return undefined;
+            }
         }
 
         // Get watcher
@@ -1739,19 +1694,24 @@ class Docker extends Trigger {
         // Get dockerApi from watcher
         const { dockerApi } = watcher;
 
-        // Get registry configuration
-        logContainer.debug(
-            `Get ${container.image.registry.name} registry manager`,
-        );
-        const registry = getState().registry[container.image.registry.name];
+        let registry: Registry | undefined;
+        let auth: Dockerode.AuthConfig | undefined;
+        let newImage = '';
+        if (!recreateOnly) {
+            // Get registry configuration
+            logContainer.debug(
+                `Get ${container.image.registry.name} registry manager`,
+            );
+            registry = getState().registry[container.image.registry.name];
 
-        logContainer.debug(
-            `Get ${container.image.registry.name} registry credentials`,
-        );
-        const auth = await registry.getAuthPull();
+            logContainer.debug(
+                `Get ${container.image.registry.name} registry credentials`,
+            );
+            auth = await registry.getAuthPull();
 
-        // Rebuild image definition string
-        const newImage = this.getNewImageFullName(registry, container);
+            // Rebuild image definition string
+            newImage = this.getNewImageFullName(registry, container);
+        }
 
         // Get current container
         const currentContainer = await this.getCurrentContainer(
@@ -1772,6 +1732,12 @@ class Docker extends Trigger {
         );
         const currentContainerState = currentContainerSpec.State;
 
+        if (recreateOnly) {
+            newImage =
+                currentContainerSpec.Config?.Image ||
+                currentContainerSpec.Image;
+        }
+
         // Inspect the old image before it can be pruned
         const oldImageSpec = await this.inspectImage(
             dockerApi,
@@ -1779,31 +1745,59 @@ class Docker extends Trigger {
             logContainer,
         );
 
-        const gated = opts.gate?.enabled === true;
-        const autoRemove = currentContainerSpec.HostConfig?.AutoRemove === true;
-        // AutoRemove containers cannot be kept as a rollback source.
-        const useArchive = (opts.archive === true || gated) && !autoRemove;
+        // Defense-in-depth: live-verify container labels against the immutable image
+        // before resolving rollback policy or running any hooks.
+        const verifiedLabels = await verifyContainerLabelsLive(
+            dockerApi,
+            container,
+            {
+                existingContainerInspect: currentContainerSpec,
+                existingImageInspect: oldImageSpec,
+                log: logContainer,
+            },
+        );
+        const verifiedContainer = verifiedLabels.container;
 
-        if ((opts.archive === true || gated) && autoRemove) {
+        const effectiveGate =
+            opts.gate ?? this.resolveRollback(verifiedContainer);
+        const gated = effectiveGate.enabled === true;
+        const autoRemove = currentContainerSpec.HostConfig?.AutoRemove === true;
+        const rollbackEnabled = opts.archive === true || gated;
+        // All non-AutoRemove containers use rename-first replacement so a failed
+        // create/start restores the previous container instead of leaving a dead
+        // Created container behind; AutoRemove containers cannot be archived.
+        const useArchive = !autoRemove;
+        const gateHealth = rollbackEnabled ? (opts.gateHealth ?? true) : false;
+        const keepArchive = rollbackEnabled ? opts.keepArchive : false;
+        const deferPrune = opts.deferPrune === true || !autoRemove;
+        const emitRollback = opts.emitRollback ?? rollbackEnabled;
+
+        if (rollbackEnabled && autoRemove) {
             logContainer.warn(
                 'Cannot keep the previous container as a rollback source because AutoRemove is enabled => plain update without rollback',
             );
         }
 
-        const deferPrune = opts.deferPrune === true || (gated && useArchive);
+        if (!recreateOnly) {
+            // Try to remove previous pulled images (deferred until after swap for non-AutoRemove)
+            if (this.configuration.prune && !deferPrune && registry) {
+                await this.pruneImages(
+                    dockerApi,
+                    registry,
+                    container,
+                    logContainer,
+                );
+            }
 
-        // Try to remove previous pulled images (deferred until the verdict when gating)
-        if (this.configuration.prune && !deferPrune) {
-            await this.pruneImages(
+            // Pull new image ahead of time
+            await this.pullImage(
                 dockerApi,
-                registry,
-                container,
+                auth,
+                newImage,
                 logContainer,
+                registry,
             );
         }
-
-        // Pull new image ahead of time
-        await this.pullImage(dockerApi, auth, newImage, logContainer, registry);
 
         // Dry-run?
         if (this.configuration.dryrun) {
@@ -1814,13 +1808,12 @@ class Docker extends Trigger {
         }
 
         // Inspect new image
-        const newImageSpec = await this.inspectImage(
-            dockerApi,
-            newImage,
-            logContainer,
-        );
+        const newImageSpec = recreateOnly
+            ? oldImageSpec
+            : await this.inspectImage(dockerApi, newImage, logContainer);
 
         if (
+            !recreateOnly &&
             newImageSpec &&
             currentContainerSpec.Image &&
             newImageSpec.Id === currentContainerSpec.Image
@@ -1838,6 +1831,18 @@ class Docker extends Trigger {
             oldImageSpec,
             newImageSpec,
         );
+
+        if (opts.resolveNetworkMode) {
+            const resolvedNetworkMode = await opts.resolveNetworkMode();
+            if (resolvedNetworkMode) {
+                containerToCreateInspect.HostConfig = {
+                    ...(containerToCreateInspect.HostConfig || {}),
+                    NetworkMode: resolvedNetworkMode,
+                };
+                delete containerToCreateInspect.Hostname;
+                delete containerToCreateInspect.ExposedPorts;
+            }
+        }
 
         // Replacing the container WUD itself runs in cannot be done in this
         // process: stopping it kills the very code that still has to remove,
@@ -1869,51 +1874,101 @@ class Docker extends Trigger {
         // Quality Gate Pre-update hooks
         const runHooks = opts.runHooks ?? true;
         const emitEvents = opts.emitEvents ?? true;
+        const hookContext = this.buildHookContext(
+            dockerApi,
+            logContainer,
+            verifiedLabels.provenanceVerified,
+            selfContainerId,
+        );
         try {
             if (emitEvents) {
-                event.emitContainerUpdatePre(container);
+                event.emitContainerUpdatePre(verifiedContainer);
             }
             if (runHooks) {
                 await HookManager.runPreHooks(
-                    container,
+                    verifiedContainer,
                     this.configuration.hooks,
-                    {
-                        triggerName: this.name,
-                        dockerApi,
-                        log: logContainer,
-                    },
+                    hookContext,
                 );
             }
 
-            // Gated / archived path.
+            // Gated / archived path (all non-AutoRemove containers).
             if (useArchive) {
-                const outcome = await this.replaceWithHealthGate(
-                    dockerApi,
-                    registry,
-                    container,
-                    currentContainer,
-                    currentContainerSpec,
-                    containerToCreateInspect,
-                    opts.gate ?? this.resolveRollback(container),
-                    currentContainerState.Running,
-                    { ...opts, deferPrune },
-                    logContainer,
-                );
-
-                if (outcome.rolledBack) {
-                    if (runHooks) {
-                        await HookManager.runRollbackHooks(
-                            container,
-                            this.configuration.hooks,
+                let outcome: SwapOutcome;
+                try {
+                    outcome = await this.replaceWithHealthGate(
+                        dockerApi,
+                        registry,
+                        verifiedContainer,
+                        currentContainer,
+                        currentContainerSpec,
+                        containerToCreateInspect,
+                        effectiveGate,
+                        currentContainerState.Running,
+                        {
+                            ...opts,
+                            gateHealth,
+                            keepArchive,
+                            deferPrune,
+                            emitRollback,
+                        },
+                        logContainer,
+                    );
+                } catch (replaceErr: unknown) {
+                    try {
+                        await watcher?.reconcileContainer?.(
+                            currentContainerSpec.Id,
                             {
-                                triggerName: this.name,
-                                dockerApi,
-                                log: logContainer,
+                                forceRefresh: true,
                             },
                         );
+                    } catch (reconcileErr: unknown) {
+                        const message =
+                            reconcileErr instanceof Error
+                                ? reconcileErr.message
+                                : String(reconcileErr);
+                        logContainer.warn(
+                            `Post-failure reconcile failed for container ${currentContainerSpec.Id}: ${message}`,
+                        );
                     }
+                    throw replaceErr;
+                }
+
+                if (outcome.rolledBack) {
                     const restoredContainerId =
                         outcome.containerId || currentContainerSpec.Id;
+                    if (!rollbackEnabled) {
+                        try {
+                            await watcher?.reconcileContainer?.(
+                                restoredContainerId,
+                                {
+                                    forceRefresh: true,
+                                },
+                            );
+                        } catch (reconcileErr: unknown) {
+                            const message =
+                                reconcileErr instanceof Error
+                                    ? reconcileErr.message
+                                    : String(reconcileErr);
+                            logContainer.warn(
+                                `Post-restore reconcile failed for container ${restoredContainerId}: ${message}`,
+                            );
+                        }
+                        throw (
+                            outcome.cause ??
+                            new Error(
+                                outcome.error?.message ||
+                                    `Container ${container.name} failed to start and was restored`,
+                            )
+                        );
+                    }
+                    if (runHooks) {
+                        await HookManager.runRollbackHooks(
+                            verifiedContainer,
+                            this.configuration.hooks,
+                            hookContext,
+                        );
+                    }
                     try {
                         await watcher.reconcileContainer(restoredContainerId, {
                             forceRefresh: true,
@@ -1926,17 +1981,13 @@ class Docker extends Trigger {
                 } else {
                     if (runHooks) {
                         await HookManager.runPostHooks(
-                            container,
+                            verifiedContainer,
                             this.configuration.hooks,
-                            {
-                                triggerName: this.name,
-                                dockerApi,
-                                log: logContainer,
-                            },
+                            hookContext,
                         );
                     }
                     if (emitEvents) {
-                        event.emitContainerUpdateSuccess(container);
+                        event.emitContainerUpdateSuccess(verifiedContainer);
                     }
 
                     const newContainerId = outcome.containerId;
@@ -1957,7 +2008,8 @@ class Docker extends Trigger {
                 return outcome;
             }
 
-            // Stop current container
+            // AutoRemove path: container is removed automatically when stopped,
+            // so we wait for its removal before creating the replacement.
             if (currentContainerState.Running) {
                 await this.stopContainer(
                     currentContainer,
@@ -1967,24 +2019,12 @@ class Docker extends Trigger {
                 );
             }
 
-            if (!autoRemove) {
-                // Remove current container
-                await this.removeContainer(
-                    currentContainer,
-                    container.name,
-                    container.id,
-                    logContainer,
-                );
-            } else {
-                // This is a special case when the container is set to be removed automatically when it stops.
-                // In this case, we need to wait for the container to be removed before creating the new one.
-                await this.waitContainerRemoved(
-                    currentContainer,
-                    container.name,
-                    container.id,
-                    logContainer,
-                );
-            }
+            await this.waitContainerRemoved(
+                currentContainer,
+                container.name,
+                container.id,
+                logContainer,
+            );
 
             // Create new container
             const newContainer =
@@ -2022,25 +2062,21 @@ class Docker extends Trigger {
             // Post-update hooks
             if (runHooks) {
                 await HookManager.runPostHooks(
-                    container,
+                    verifiedContainer,
                     this.configuration.hooks,
-                    {
-                        triggerName: this.name,
-                        dockerApi,
-                        log: logContainer,
-                    },
+                    hookContext,
                 );
             }
             if (emitEvents) {
-                event.emitContainerUpdateSuccess(container);
+                event.emitContainerUpdateSuccess(verifiedContainer);
             }
 
             // Remove previous image
-            if (this.configuration.prune) {
+            if (this.configuration.prune && !recreateOnly && registry) {
                 await this.removePreviousImage(
                     dockerApi,
                     registry,
-                    container,
+                    verifiedContainer,
                     logContainer,
                 );
             }
@@ -2049,13 +2085,9 @@ class Docker extends Trigger {
             if (runHooks) {
                 try {
                     await HookManager.runFailureHooks(
-                        container,
+                        verifiedContainer,
                         this.configuration.hooks,
-                        {
-                            triggerName: this.name,
-                            dockerApi,
-                            log: logContainer,
-                        },
+                        hookContext,
                     );
                 } catch (hookErr: any) {
                     logContainer.error(
@@ -2064,8 +2096,9 @@ class Docker extends Trigger {
                 }
             }
             container.error = e.message;
+            verifiedContainer.error = e.message;
             if (emitEvents) {
-                event.emitContainerUpdateFailure(container);
+                event.emitContainerUpdateFailure(verifiedContainer);
             }
             throw e;
         }
@@ -2084,6 +2117,168 @@ class Docker extends Trigger {
      */
     supportsPreload(): boolean {
         return true;
+    }
+
+    /**
+     * Resolve the target image reference and whether it can be verified locally
+     * without ambiguity (e.g. pinned by digest or a distinct tag vs. mutable `:latest`).
+     */
+    resolvePreloadTarget(
+        container: Container,
+        registry: Registry | undefined = getState().registry[
+            container.image?.registry?.name
+        ],
+    ): PreloadTarget {
+        const isSemver =
+            container.image.tag?.semver && !container.image.digest?.watch;
+        let targetTagOrDigest: string;
+        let canInspectLocally: boolean;
+        let fallbackIndexImageFullName: string | undefined;
+
+        if (isSemver) {
+            targetTagOrDigest =
+                container.updateKind?.remoteValue ??
+                container.result?.tag ??
+                container.image.tag.value;
+            canInspectLocally =
+                Boolean(targetTagOrDigest) &&
+                targetTagOrDigest !== container.image.tag?.value;
+        } else {
+            const digest =
+                container.result?.digest ??
+                (container.updateKind?.kind === 'digest'
+                    ? container.updateKind.remoteValue
+                    : undefined);
+            if (digest) {
+                targetTagOrDigest = digest.includes(':')
+                    ? digest
+                    : `sha256:${digest}`;
+                canInspectLocally = true;
+                if (
+                    container.result?.indexDigest &&
+                    container.result.indexDigest !== digest
+                ) {
+                    const normalizedIndexDigest =
+                        container.result.indexDigest.includes(':')
+                            ? container.result.indexDigest
+                            : `sha256:${container.result.indexDigest}`;
+                    fallbackIndexImageFullName = registry
+                        ? registry.getImageFullName(
+                              container.image,
+                              normalizedIndexDigest,
+                          )
+                        : normalizedIndexDigest;
+                }
+            } else {
+                targetTagOrDigest =
+                    container.updateKind?.remoteValue ??
+                    container.result?.tag ??
+                    container.image.tag?.value ??
+                    'latest';
+                canInspectLocally =
+                    Boolean(targetTagOrDigest) &&
+                    targetTagOrDigest !== container.image.tag?.value;
+            }
+        }
+
+        const imageFullName = registry
+            ? registry.getImageFullName(container.image, targetTagOrDigest)
+            : targetTagOrDigest;
+
+        return {
+            imageFullName,
+            fallbackIndexImageFullName,
+            canInspectLocally,
+        };
+    }
+
+    private isImageNotFoundError(error: unknown): boolean {
+        if (!error || typeof error !== 'object') {
+            return false;
+        }
+        const err = error as { statusCode?: number; message?: string };
+        if (err.statusCode === 404) {
+            return true;
+        }
+        return /no such image/i.test(err.message ?? '');
+    }
+
+    /**
+     * Silently check whether an image reference exists in the local Docker daemon.
+     * Returns:
+     * - 'present' when inspect succeeds
+     * - 'missing' strictly on HTTP 404 / "no such image"
+     * - 'unknown' when the Docker client lacks inspect or on transient non-404 errors
+     */
+    async checkLocalImage(
+        dockerApi: Dockerode | undefined,
+        imageRef: string | undefined,
+        fallbackImageRef?: string,
+    ): Promise<'present' | 'missing' | 'unknown'> {
+        if (
+            !imageRef ||
+            !dockerApi ||
+            typeof dockerApi.getImage !== 'function'
+        ) {
+            return 'unknown';
+        }
+
+        const refsToCheck: string[] = [imageRef];
+        const fqRef = this.getFullyQualifiedImage(imageRef);
+        if (fqRef && !refsToCheck.includes(fqRef)) {
+            refsToCheck.push(fqRef);
+        }
+        if (fallbackImageRef && !refsToCheck.includes(fallbackImageRef)) {
+            refsToCheck.push(fallbackImageRef);
+            const fqFallback = this.getFullyQualifiedImage(fallbackImageRef);
+            if (fqFallback && !refsToCheck.includes(fqFallback)) {
+                refsToCheck.push(fqFallback);
+            }
+        }
+
+        let sawNotFound = false;
+        for (const ref of refsToCheck) {
+            try {
+                const image = await dockerApi.getImage(ref);
+                if (!image || typeof image.inspect !== 'function') {
+                    return 'unknown';
+                }
+                await image.inspect();
+                return 'present';
+            } catch (e: unknown) {
+                if (this.isImageNotFoundError(e)) {
+                    sawNotFound = true;
+                    continue;
+                }
+                return 'unknown';
+            }
+        }
+
+        return sawNotFound ? 'missing' : 'unknown';
+    }
+
+    /**
+     * Check whether the target image is already preloaded on the container's daemon.
+     * Re-pulls only if the persisted flag is unset or local inspection confirms 404 (pruned).
+     */
+    async isPreloaded(container: Container): Promise<boolean> {
+        if (!container.result?.preloaded) {
+            return false;
+        }
+        const target = this.resolvePreloadTarget(container);
+        if (!target.canInspectLocally) {
+            return true;
+        }
+        const watcher = this.getWatcher(container);
+        if (!watcher?.dockerApi) {
+            return true;
+        }
+        const status = await this.checkLocalImage(
+            watcher.dockerApi,
+            target.imageFullName,
+            target.fallbackIndexImageFullName,
+        );
+        return status !== 'missing';
     }
 
     /**
@@ -2128,55 +2323,52 @@ class Docker extends Trigger {
 
         const { dockerApi } = watcher;
         const registry = getState().registry[container.image.registry.name];
-        const auth = registry ? await registry.getAuthPull() : undefined;
+        const target = this.resolvePreloadTarget(container, registry);
+        const { imageFullName, fallbackIndexImageFullName, canInspectLocally } =
+            target;
 
-        // Determine image pull target:
-        // - If SemVer tag (container.image.tag.semver): pull candidate tag (repo:${container.result.tag})
-        // - If floating tag or digest watch (!container.image.tag.semver or container.image.digest.watch):
-        //   pull strictly by manifest digest (repo@sha256:${container.result.digest}) to keep daemon RepoTags intact
-        const isSemver =
-            container.image.tag?.semver && !container.image.digest?.watch;
-        let targetTagOrDigest: string;
+        const imagePreloadKey = `${container.watcher}::${imageFullName}`;
+        let pullPromise = inFlightImagePreloads.get(imagePreloadKey);
 
-        if (isSemver) {
-            targetTagOrDigest =
-                container.updateKind?.remoteValue ??
-                container.result?.tag ??
-                container.image.tag.value;
-        } else {
-            const digest =
-                container.result?.digest ??
-                (container.updateKind?.kind === 'digest'
-                    ? container.updateKind.remoteValue
-                    : undefined);
-            if (digest) {
-                targetTagOrDigest = digest.includes(':')
-                    ? digest
-                    : `sha256:${digest}`;
-            } else {
-                targetTagOrDigest =
-                    container.updateKind?.remoteValue ??
-                    container.result?.tag ??
-                    container.image.tag?.value ??
-                    'latest';
-            }
+        if (!pullPromise) {
+            pullPromise = (async () => {
+                if (canInspectLocally) {
+                    const localStatus = await this.checkLocalImage(
+                        dockerApi,
+                        imageFullName,
+                        fallbackIndexImageFullName,
+                    );
+                    if (localStatus === 'present') {
+                        logContainer.debug(
+                            `Image ${imageFullName} is already present locally => skip preload pull`,
+                        );
+                        return;
+                    }
+                }
+
+                const auth = registry
+                    ? await registry.getAuthPull()
+                    : undefined;
+                await this.pullImage(
+                    dockerApi,
+                    auth,
+                    imageFullName,
+                    logContainer,
+                    registry,
+                );
+
+                logContainer.info(
+                    `Preloaded image ${imageFullName} for container ${container.name}`,
+                );
+            })().finally(() => {
+                inFlightImagePreloads.delete(imagePreloadKey);
+            });
+
+            inFlightImagePreloads.set(imagePreloadKey, pullPromise);
         }
 
-        const imageFullName = registry
-            ? registry.getImageFullName(container.image, targetTagOrDigest)
-            : targetTagOrDigest;
+        await pullPromise;
 
-        await this.pullImage(
-            dockerApi,
-            auth,
-            imageFullName,
-            logContainer,
-            registry,
-        );
-
-        logContainer.info(
-            `Preloaded image ${imageFullName} for container ${container.name}`,
-        );
         if (container.result) {
             container.result.preloaded = true;
         }
@@ -2223,14 +2415,12 @@ class Docker extends Trigger {
      */
     async trigger(
         container: Container,
-        options?: { runHooks?: boolean; emitEvents?: boolean },
+        options?: PerformUpdateOptions,
     ): Promise<void> {
-        this.assertNotUpstreamTracked(container);
-        await this.performUpdate(container, {
-            gate: this.resolveRollback(container),
-            runHooks: options?.runHooks,
-            emitEvents: options?.emitEvents,
-        });
+        if (!options?.recreateOnly) {
+            this.assertNotUpstreamTracked(container);
+        }
+        await this.performUpdate(container, options);
     }
 
     /**

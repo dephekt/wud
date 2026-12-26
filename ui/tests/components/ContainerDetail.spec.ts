@@ -79,6 +79,13 @@ describe('ContainerDetail', () => {
     expect(wrapper.text()).toContain('https://github.com/example/app/releases');
     expect(wrapper.text()).toContain('Source Code');
     expect(wrapper.text()).toContain('https://github.com/example/app');
+
+    const externalLinks = wrapper.findAll('a[target="_blank"]');
+    expect(externalLinks).toHaveLength(3);
+    externalLinks.forEach((link: any) => {
+      expect(link.attributes('rel')).toBe('noopener noreferrer');
+      expect(link.classes()).toContain('text-break');
+    });
   });
 
   it('renders Release notes with candidate changelogUrl when updateAvailable is true', () => {
@@ -131,5 +138,30 @@ describe('ContainerDetail', () => {
 
     await wrapper.vm.copyToClipboard('container id', 'c123456789');
     expect(clipboardService.copyToClipboard).toHaveBeenCalledWith('c123456789');
+  });
+
+  it('does not render unsafe javascript: URLs as href links', () => {
+    wrapper = mount(ContainerDetail, {
+      props: {
+        container: {
+          ...baseContainer,
+          updateAvailable: true,
+          documentationUrl: 'javascript:alert(1)',
+          changelogUrl: 'data:text/html,<script>alert(1)</script>',
+          upstreamUrl: 'vbscript:msgbox(1)',
+          result: {
+            changelogUrl: 'javascript:alert(2)',
+          },
+        },
+      },
+    });
+
+    const hrefs = wrapper
+      .findAll('a')
+      .map((a: any) => a.attributes('href'))
+      .filter(Boolean);
+    expect(hrefs.some((href: string) => href.startsWith('javascript:'))).toBe(false);
+    expect(hrefs.some((href: string) => href.startsWith('data:'))).toBe(false);
+    expect(hrefs.some((href: string) => href.startsWith('vbscript:'))).toBe(false);
   });
 });

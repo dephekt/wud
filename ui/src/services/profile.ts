@@ -1,6 +1,6 @@
 import { url } from './base';
 import { isDemoMode, mockService } from './mock';
-import { UserItem } from './user';
+import { UserItem, UserPreferences } from './user';
 
 export interface ApiTokenItem {
   id: string;
@@ -23,10 +23,9 @@ export async function getProfile(): Promise<UserItem> {
   return response.json();
 }
 
-export async function updatePreferences(preferences: {
-  theme?: 'light' | 'dark';
-  [key: string]: any;
-}): Promise<UserItem> {
+export async function updatePreferences(
+  preferences: UserPreferences,
+): Promise<UserItem> {
   if (isDemoMode()) {
     return mockService.updatePreferences(preferences);
   }

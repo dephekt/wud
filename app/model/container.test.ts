@@ -1045,6 +1045,110 @@ describe('cool-down delay logic', () => {
     });
 });
 
+describe('cool-down start point (delayFrom)', () => {
+    const baseContainer = {
+        id: 'container-delay-from-test',
+        name: 'test-delay-from',
+        watcher: 'local',
+        image: {
+            id: 'img-1',
+            registry: { name: 'hub', url: 'https://hub' },
+            name: 'app',
+            tag: { value: '1.0.0', semver: true },
+            digest: { watch: false },
+            architecture: 'amd64',
+            os: 'linux',
+            created: '2023-01-01T00:00:00.000Z',
+        },
+    };
+    const yearAgo = new Date(Date.now() - 365 * 24 * 3600 * 1000).toISOString();
+
+    test('should count the delay from detection, not from an old image creation date', () => {
+        const detectedAt = new Date(
+            Date.now() - 24 * 3600 * 1000,
+        ).toISOString();
+        const validated = container.validate({
+            ...baseContainer,
+            delay: '7d',
+            delayFrom: 'detected',
+            result: { tag: '2.0.0', created: yearAgo, detectedAt },
+        });
+
+        expect(validated.isCoolingDown).toBe(true);
+        expect(validated.updateAvailable).toBe(false);
+        expect(validated.coolingDownUntil).toBe(
+            new Date(detectedAt).getTime() + 7 * 24 * 3600 * 1000,
+        );
+    });
+
+    test('should release the update once the delay since detection has elapsed', () => {
+        const detectedAt = new Date(
+            Date.now() - 8 * 24 * 3600 * 1000,
+        ).toISOString();
+        const validated = container.validate({
+            ...baseContainer,
+            delay: '7d',
+            delayFrom: 'detected',
+            result: { tag: '2.0.0', created: yearAgo, detectedAt },
+        });
+
+        expect(validated.isCoolingDown).toBe(false);
+        expect(validated.updateAvailable).toBe(true);
+    });
+
+    test('should cool down an image without creation date when counting from detection', () => {
+        const detectedAt = new Date(Date.now() - 3600 * 1000).toISOString();
+        const validated = container.validate({
+            ...baseContainer,
+            delay: '7d',
+            delayFrom: 'detected',
+            result: { tag: '2.0.0', detectedAt },
+        });
+
+        expect(validated.isCoolingDown).toBe(true);
+        expect(validated.updateAvailable).toBe(false);
+    });
+
+    test('should treat a result not yet detected as detected now', () => {
+        const before = Date.now();
+        const validated = container.validate({
+            ...baseContainer,
+            delay: '7d',
+            delayFrom: 'detected',
+            result: { tag: '2.0.0', created: yearAgo },
+        });
+
+        expect(validated.isCoolingDown).toBe(true);
+        expect(validated.updateAvailable).toBe(false);
+        expect(validated.coolingDownUntil).toBeGreaterThanOrEqual(
+            before + 7 * 24 * 3600 * 1000,
+        );
+    });
+
+    test('should keep counting from the creation date by default', () => {
+        const detectedAt = new Date(Date.now() - 3600 * 1000).toISOString();
+        const validated = container.validate({
+            ...baseContainer,
+            delay: '7d',
+            result: { tag: '2.0.0', created: yearAgo, detectedAt },
+        });
+
+        expect(validated.isCoolingDown).toBe(false);
+        expect(validated.updateAvailable).toBe(true);
+    });
+
+    test('should reject an unknown delayFrom value', () => {
+        expect(() =>
+            container.validate({
+                ...baseContainer,
+                delay: '7d',
+                delayFrom: 'published',
+                result: { tag: '2.0.0' },
+            }),
+        ).toThrow();
+    });
+});
+
 describe('rich container metadata', () => {
     describe('isDockerOfficialImage', () => {
         test('should return false for a locally built image tracking an upstream image (#664)', () => {
@@ -2382,5 +2486,577 @@ describe('upstream image tracking (#664)', () => {
         expect(validated.updateKind.semverDiff).toBe('patch');
         expect(validated.updateKind.localValue).toBe('custom');
         expect(validated.updateKind.remoteValue).toBe('2.9.2-alpine');
+    });
+});
+
+describe('sanitizeHttpUrl', () => {
+    test('accepts valid http and https URLs and trims surrounding whitespace', () => {
+        expect(
+            container.sanitizeHttpUrl('  https://github.com/getwud/wud  '),
+        ).toBe('https://github.com/getwud/wud');
+        expect(
+            container.sanitizeHttpUrl(
+                'http://gitea.local:3000/org/repo?tab=readme#top',
+            ),
+        ).toBe('http://gitea.local:3000/org/repo?tab=readme#top');
+    });
+
+    test('rejects non-strings, empty strings, and whitespace-only strings', () => {
+        expect(container.sanitizeHttpUrl(undefined)).toBeUndefined();
+        expect(container.sanitizeHttpUrl(null)).toBeUndefined();
+        expect(container.sanitizeHttpUrl(123)).toBeUndefined();
+        expect(container.sanitizeHttpUrl({})).toBeUndefined();
+        expect(container.sanitizeHttpUrl('')).toBeUndefined();
+        expect(container.sanitizeHttpUrl('   \t  ')).toBeUndefined();
+    });
+
+    test('rejects strings containing ASCII control characters', () => {
+        expect(
+            container.sanitizeHttpUrl('https://github.com/org/repo\x00'),
+        ).toBeUndefined();
+        expect(
+            container.sanitizeHttpUrl('https://github.com/org/\nrepo'),
+        ).toBeUndefined();
+        expect(
+            container.sanitizeHttpUrl('https://github.com/org/\rrepo'),
+        ).toBeUndefined();
+        expect(
+            container.sanitizeHttpUrl('https://github.com/org/\x1frepo'),
+        ).toBeUndefined();
+        expect(
+            container.sanitizeHttpUrl('https://github.com/org/\x7frepo'),
+        ).toBeUndefined();
+    });
+
+    test('rejects unsafe or non-HTTP(S) schemes and unparseable URLs', () => {
+        expect(
+            container.sanitizeHttpUrl('javascript:alert(1)'),
+        ).toBeUndefined();
+        expect(
+            container.sanitizeHttpUrl(
+                'data:text/html,<script>alert(1)</script>',
+            ),
+        ).toBeUndefined();
+        expect(container.sanitizeHttpUrl('file:///etc/passwd')).toBeUndefined();
+        expect(
+            container.sanitizeHttpUrl('ssh://git@github.com/org/repo.git'),
+        ).toBeUndefined();
+        expect(
+            container.sanitizeHttpUrl('git://github.com/org/repo.git'),
+        ).toBeUndefined();
+        expect(
+            container.sanitizeHttpUrl('ftp://example.com/repo'),
+        ).toBeUndefined();
+        expect(
+            container.sanitizeHttpUrl('git@github.com:org/repo.git'),
+        ).toBeUndefined();
+        expect(container.sanitizeHttpUrl('not-a-url')).toBeUndefined();
+        expect(container.sanitizeHttpUrl('http://')).toBeUndefined();
+    });
+
+    test('rejects URLs with embedded credentials', () => {
+        expect(
+            container.sanitizeHttpUrl('https://user:pass@github.com/org/repo'),
+        ).toBeUndefined();
+        expect(
+            container.sanitizeHttpUrl('https://token@github.com/org/repo'),
+        ).toBeUndefined();
+        expect(
+            container.sanitizeHttpUrl('https://:secret@github.com/org/repo'),
+        ).toBeUndefined();
+    });
+
+    test('strips trailing .git suffix only when stripGitSuffix is true and not a bare /.git path', () => {
+        expect(
+            container.sanitizeHttpUrl('https://github.com/org/repo.git', {
+                stripGitSuffix: true,
+            }),
+        ).toBe('https://github.com/org/repo');
+        expect(
+            container.sanitizeHttpUrl('https://github.com/org/repo.git/', {
+                stripGitSuffix: true,
+            }),
+        ).toBe('https://github.com/org/repo');
+        expect(
+            container.sanitizeHttpUrl(
+                'https://github.com/org/repo.GIT?ref=main#readme',
+                { stripGitSuffix: true },
+            ),
+        ).toBe('https://github.com/org/repo?ref=main#readme');
+        expect(
+            container.sanitizeHttpUrl('https://example.com/.git', {
+                stripGitSuffix: true,
+            }),
+        ).toBe('https://example.com/.git');
+        expect(
+            container.sanitizeHttpUrl('https://example.com/.git/', {
+                stripGitSuffix: true,
+            }),
+        ).toBe('https://example.com/.git/');
+        expect(
+            container.sanitizeHttpUrl('https://example.com/sub/.git', {
+                stripGitSuffix: true,
+            }),
+        ).toBe('https://example.com/sub/.git');
+        // Without stripGitSuffix, .git is preserved
+        expect(
+            container.sanitizeHttpUrl('https://github.com/org/repo.git'),
+        ).toBe('https://github.com/org/repo.git');
+    });
+});
+
+describe('OCI and legacy image label link auto-discovery (#1620)', () => {
+    const createCommunityBase = (overrides: Record<string, any> = {}) => ({
+        id: 'c-oci-1',
+        name: 'my-service',
+        watcher: 'docker',
+        image: {
+            id: 'img-oci-1',
+            name: 'org/my-service',
+            registry: { name: 'ghcr', url: 'https://ghcr.io/v2' },
+            tag: { value: '1.2.3', semver: true },
+            digest: { watch: false },
+            architecture: 'amd64',
+            os: 'linux',
+        },
+        ...overrides,
+    });
+
+    const createOfficialBase = (overrides: Record<string, any> = {}) => ({
+        id: 'c-oci-official',
+        name: 'nginx',
+        watcher: 'docker',
+        image: {
+            id: 'img-oci-official',
+            name: 'library/nginx',
+            registry: { name: 'hub', url: 'https://registry-1.docker.io/v2' },
+            tag: { value: '1.27.0', semver: true },
+            digest: { watch: false },
+            architecture: 'amd64',
+            os: 'linux',
+        },
+        ...overrides,
+    });
+
+    test('discovers upstreamUrl from org.opencontainers.image.source and strips trailing .git', () => {
+        const validated = container.validate(
+            createCommunityBase({
+                labels: {
+                    [container.OCI_SOURCE_LABEL]:
+                        'https://github.com/getwud/wud.git',
+                },
+            }),
+        );
+
+        expect(validated.upstreamUrl).toBe('https://github.com/getwud/wud');
+        expect(validated.documentationUrl).toBeUndefined();
+        expect(validated.link).toBe('https://github.com/getwud/wud');
+    });
+
+    test('falls back to org.label-schema.vcs-url when org.opencontainers.image.source is absent or invalid', () => {
+        const fromLegacy = container.validate(
+            createCommunityBase({
+                labels: {
+                    [container.LEGACY_VCS_URL_LABEL]:
+                        'https://gitlab.com/org/repo.git/',
+                },
+            }),
+        );
+        expect(fromLegacy.upstreamUrl).toBe('https://gitlab.com/org/repo');
+
+        const afterInvalidOci = container.validate(
+            createCommunityBase({
+                labels: {
+                    [container.OCI_SOURCE_LABEL]:
+                        'ssh://git@github.com/org/repo.git',
+                    [container.LEGACY_VCS_URL_LABEL]:
+                        'https://github.com/org/repo.git',
+                },
+            }),
+        );
+        expect(afterInvalidOci.upstreamUrl).toBe('https://github.com/org/repo');
+    });
+
+    test('prefers org.opencontainers.image.source over org.label-schema.vcs-url', () => {
+        const validated = container.validate(
+            createCommunityBase({
+                labels: {
+                    [container.OCI_SOURCE_LABEL]: 'https://github.com/org/new',
+                    [container.LEGACY_VCS_URL_LABEL]:
+                        'https://github.com/org/legacy',
+                },
+            }),
+        );
+        expect(validated.upstreamUrl).toBe('https://github.com/org/new');
+    });
+
+    test('explicit wud.link.upstream overrides OCI source label and invalid explicit label does NOT silently fall back', () => {
+        const overridden = container.validate(
+            createCommunityBase({
+                labels: {
+                    'wud.link.upstream': 'https://codeberg.org/org/custom',
+                    [container.OCI_SOURCE_LABEL]: 'https://github.com/org/oci',
+                },
+            }),
+        );
+        expect(overridden.upstreamUrl).toBe('https://codeberg.org/org/custom');
+
+        const invalidExplicit = container.validate(
+            createCommunityBase({
+                labels: {
+                    'wud.link.upstream': 'not-a-valid-uri',
+                    [container.OCI_SOURCE_LABEL]: 'https://github.com/org/oci',
+                },
+            }),
+        );
+        expect(invalidExplicit.upstreamUrl).toBeUndefined();
+    });
+
+    test('whitespace-only container.upstreamUrl falls through to OCI source label', () => {
+        const validated = container.validate(
+            createCommunityBase({
+                upstreamUrl: '   ',
+                labels: {
+                    [container.OCI_SOURCE_LABEL]: 'https://github.com/org/repo',
+                },
+            }),
+        );
+        expect(validated.upstreamUrl).toBe('https://github.com/org/repo');
+    });
+
+    test('never runs renderLinkTemplate on OCI or legacy label values', () => {
+        const validated = container.validate(
+            createCommunityBase({
+                labels: {
+                    [container.OCI_SOURCE_LABEL]:
+                        'https://github.com/org/repo?ref=${major}.${minor}',
+                    [container.OCI_DOCUMENTATION_LABEL]:
+                        'https://docs.example.com/?v=${tag}',
+                },
+            }),
+        );
+        // Either rejected by strict URI validation or kept literal without interpolating 1.2 / 1.2.3
+        if (validated.upstreamUrl) {
+            expect(validated.upstreamUrl).not.toContain('1.2');
+        }
+        if (validated.documentationUrl) {
+            expect(validated.documentationUrl).not.toContain('1.2.3');
+        }
+    });
+
+    test('discovers documentationUrl from org.opencontainers.image.documentation without deduplicating against upstreamUrl', () => {
+        const validated = container.validate(
+            createCommunityBase({
+                labels: {
+                    [container.OCI_SOURCE_LABEL]: 'https://github.com/org/repo',
+                    [container.OCI_DOCUMENTATION_LABEL]:
+                        'https://github.com/org/repo',
+                },
+            }),
+        );
+        expect(validated.upstreamUrl).toBe('https://github.com/org/repo');
+        expect(validated.documentationUrl).toBe('https://github.com/org/repo');
+    });
+
+    test('discovers documentationUrl from org.opencontainers.image.url when distinct from upstreamUrl', () => {
+        const validated = container.validate(
+            createCommunityBase({
+                labels: {
+                    [container.OCI_SOURCE_LABEL]: 'https://github.com/org/repo',
+                    [container.OCI_URL_LABEL]: 'https://project.example.com/',
+                },
+            }),
+        );
+        expect(validated.upstreamUrl).toBe('https://github.com/org/repo');
+        expect(validated.documentationUrl).toBe('https://project.example.com/');
+    });
+
+    test('deduplicates org.opencontainers.image.url when equivalent to upstreamUrl (trailing slash, .git, case-insensitive host)', () => {
+        const validated = container.validate(
+            createCommunityBase({
+                labels: {
+                    [container.OCI_SOURCE_LABEL]:
+                        'https://github.com/org/repo.git',
+                    [container.OCI_URL_LABEL]: 'https://GITHUB.COM/org/repo/',
+                },
+            }),
+        );
+        expect(validated.upstreamUrl).toBe('https://github.com/org/repo');
+        expect(validated.documentationUrl).toBeUndefined();
+    });
+
+    test('falls through from invalid org.opencontainers.image.documentation to valid org.opencontainers.image.url', () => {
+        const validated = container.validate(
+            createCommunityBase({
+                labels: {
+                    [container.OCI_DOCUMENTATION_LABEL]: 'javascript:alert(1)',
+                    [container.OCI_URL_LABEL]: 'https://docs.example.com',
+                },
+            }),
+        );
+        expect(validated.documentationUrl).toBe('https://docs.example.com/');
+    });
+
+    test('explicit wud.link.doc and wud.link.template override OCI doc/url and invalid explicit doc does NOT fall back', () => {
+        const explicitDoc = container.validate(
+            createCommunityBase({
+                labels: {
+                    'wud.link.doc': 'https://custom-docs.example.com',
+                    [container.OCI_DOCUMENTATION_LABEL]:
+                        'https://oci-docs.example.com',
+                },
+            }),
+        );
+        expect(explicitDoc.documentationUrl).toBe(
+            'https://custom-docs.example.com',
+        );
+
+        const explicitTemplate = container.validate(
+            createCommunityBase({
+                labels: {
+                    'wud.link.template':
+                        'https://tpl.example.com/v${major}.${minor}',
+                    [container.OCI_DOCUMENTATION_LABEL]:
+                        'https://oci-docs.example.com',
+                },
+            }),
+        );
+        expect(explicitTemplate.documentationUrl).toBe(
+            'https://tpl.example.com/v1.2',
+        );
+
+        const invalidExplicitDoc = container.validate(
+            createOfficialBase({
+                labels: {
+                    'wud.link.doc': 'not-a-valid-uri',
+                    [container.OCI_DOCUMENTATION_LABEL]:
+                        'https://nginx.org/en/docs/',
+                },
+            }),
+        );
+        expect(invalidExplicitDoc.documentationUrl).toBeUndefined();
+    });
+
+    test('official Docker Hub image precedence: OCI doc/url wins when distinct, deduplicated OCI url falls back to Docker Hub', () => {
+        const withOciDoc = container.validate(
+            createOfficialBase({
+                labels: {
+                    [container.OCI_DOCUMENTATION_LABEL]:
+                        'https://nginx.org/en/docs/',
+                },
+            }),
+        );
+        expect(withOciDoc.documentationUrl).toBe('https://nginx.org/en/docs/');
+
+        const withDistinctUrl = container.validate(
+            createOfficialBase({
+                labels: {
+                    [container.OCI_SOURCE_LABEL]:
+                        'https://github.com/nginxinc/docker-nginx',
+                    [container.OCI_URL_LABEL]: 'https://nginx.org/',
+                },
+            }),
+        );
+        expect(withDistinctUrl.upstreamUrl).toBe(
+            'https://github.com/nginxinc/docker-nginx',
+        );
+        expect(withDistinctUrl.documentationUrl).toBe('https://nginx.org/');
+
+        const withDuplicateUrl = container.validate(
+            createOfficialBase({
+                labels: {
+                    [container.OCI_SOURCE_LABEL]:
+                        'https://github.com/nginxinc/docker-nginx.git',
+                    [container.OCI_URL_LABEL]:
+                        'https://github.com/nginxinc/docker-nginx/',
+                },
+            }),
+        );
+        expect(withDuplicateUrl.upstreamUrl).toBe(
+            'https://github.com/nginxinc/docker-nginx',
+        );
+        expect(withDuplicateUrl.documentationUrl).toBe(
+            'https://hub.docker.com/_/nginx',
+        );
+    });
+
+    test('rejects unsafe OCI URLs (javascript:, credentials, control chars) leaving metadata undefined', () => {
+        const validated = container.validate(
+            createCommunityBase({
+                labels: {
+                    [container.OCI_SOURCE_LABEL]: 'javascript:alert(1)',
+                    [container.LEGACY_VCS_URL_LABEL]:
+                        'https://user:pass@github.com/org/repo',
+                    [container.OCI_DOCUMENTATION_LABEL]:
+                        'data:text/html,<h1>x</h1>',
+                    [container.OCI_URL_LABEL]: 'https://example.com/a\nb',
+                },
+            }),
+        );
+        expect(validated.upstreamUrl).toBeUndefined();
+        expect(validated.documentationUrl).toBeUndefined();
+    });
+
+    test('resolveContainerMetadata and validate are idempotent on OCI-discovered links', () => {
+        const first = container.validate(
+            createCommunityBase({
+                labels: {
+                    [container.OCI_SOURCE_LABEL]:
+                        'https://github.com/getwud/wud.git',
+                    [container.OCI_DOCUMENTATION_LABEL]:
+                        'https://getwud.github.io/wud/',
+                },
+            }),
+        );
+        const second = container.validate(first);
+
+        expect(second.upstreamUrl).toBe('https://github.com/getwud/wud');
+        expect(second.documentationUrl).toBe('https://getwud.github.io/wud/');
+        expect(second.link).toBe('https://getwud.github.io/wud/');
+    });
+});
+
+describe('HTTP(S) URI scheme restriction across container links', () => {
+    const unsafeUris = [
+        'javascript:alert(1)',
+        'JAVASCRIPT:alert(1)',
+        'data:text/html,<script>alert(1)</script>',
+        'vbscript:msgbox(1)',
+        'file:///etc/passwd',
+        'https://user:pass@example.com/path',
+        'http://user@example.com/path',
+        'https://example.com/a\nb',
+        'https://example.com/a\rb',
+        'https://example.com/a\x00b',
+        'https://example.com/a\x7fb',
+        'ftp://example.com/file',
+        '',
+        '   ',
+    ];
+
+    test.each(unsafeUris)(
+        'isValidUri rejects unsafe or non-http(s) URI: %j',
+        (uri) => {
+            expect(container.isValidUri(uri)).toBe(false);
+        },
+    );
+
+    test.each([
+        'http://example.com',
+        'https://example.com',
+        'https://release-1.0.0.acme.com',
+        'https://github.com/getwud/wud/releases/tag/1.0.0',
+        '  https://example.com/trimmed  ',
+    ])('isValidUri accepts valid HTTP(S) URI: %j', (uri) => {
+        expect(container.isValidUri(uri)).toBe(true);
+    });
+
+    test.each([
+        'javascript:alert(1)',
+        'data:text/html,<script>alert(1)</script>',
+        'vbscript:msgbox(1)',
+        'file:///etc/passwd',
+        'https://user:pass@example.com/docs',
+        'https://example.com/a\nb',
+    ])(
+        'rejects unsafe URI %j across all wud.link.* labels and link/result fields',
+        (unsafeUri) => {
+            const validated = container.validate({
+                id: '123',
+                name: 'test-container',
+                watcher: 'local',
+                link: unsafeUri,
+                documentationUrl: unsafeUri,
+                changelogUrl: unsafeUri,
+                upstreamUrl: unsafeUri,
+                labels: {
+                    'wud.link.doc': unsafeUri,
+                    'wud.link.changelog': unsafeUri,
+                    'wud.link.upstream': unsafeUri,
+                    'wud.link.template': unsafeUri,
+                },
+                image: {
+                    id: 'img-1',
+                    registry: {
+                        name: 'hub',
+                        url: 'https://registry-1.docker.io',
+                    },
+                    name: 'org/app',
+                    tag: { value: '1.0.0', semver: true },
+                    digest: { watch: false },
+                    architecture: 'amd64',
+                    os: 'linux',
+                },
+                result: {
+                    tag: '2.0.0',
+                    link: unsafeUri,
+                    changelogUrl: unsafeUri,
+                },
+            });
+
+            expect(validated.documentationUrl).toBeUndefined();
+            expect(validated.changelogUrl).toBeUndefined();
+            expect(validated.upstreamUrl).toBeUndefined();
+            expect(validated.link).toBeUndefined();
+            expect(validated.result?.link).toBeUndefined();
+            expect(validated.result?.changelogUrl).toBeUndefined();
+            expect(
+                container.testable_getLink(validated, '1.0.0'),
+            ).toBeUndefined();
+        },
+    );
+
+    test('validates rendered linkTemplate output and preserves templates without trailing slashes', () => {
+        const validated = container.validate({
+            id: '123',
+            name: 'test-container',
+            watcher: 'local',
+            linkTemplate: 'https://release-${raw}.acme.com',
+            image: {
+                id: 'img-1',
+                registry: { name: 'hub', url: 'https://registry-1.docker.io' },
+                name: 'org/app',
+                tag: { value: '1.0.0', semver: true },
+                digest: { watch: false },
+                architecture: 'amd64',
+                os: 'linux',
+            },
+            result: {
+                tag: '2.0.0',
+            },
+        });
+
+        expect(validated.documentationUrl).toBe(
+            'https://release-1.0.0.acme.com',
+        );
+        expect(validated.link).toBe('https://release-1.0.0.acme.com');
+        expect(validated.result?.link).toBe('https://release-2.0.0.acme.com');
+    });
+
+    test('getLink returns undefined when rendered linkTemplate produces a non-http(s) scheme', () => {
+        const validated = container.validate({
+            id: '123',
+            name: 'test-container',
+            watcher: 'local',
+            linkTemplate: '${raw}:alert(1)',
+            image: {
+                id: 'img-1',
+                registry: { name: 'hub', url: 'https://registry-1.docker.io' },
+                name: 'org/app',
+                tag: { value: 'javascript', semver: false },
+                digest: { watch: false },
+                architecture: 'amd64',
+                os: 'linux',
+            },
+            result: {
+                tag: 'javascript',
+            },
+        });
+
+        expect(
+            container.testable_getLink(validated, 'javascript'),
+        ).toBeUndefined();
+        expect(validated.link).toBeUndefined();
+        expect(validated.result?.link).toBeUndefined();
     });
 });

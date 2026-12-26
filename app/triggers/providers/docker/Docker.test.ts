@@ -30,6 +30,8 @@ const configurationValid = {
     autoremovetimeout: 10000,
     selfupdate: false,
     selfupdatetimeout: 120000,
+    allowlabelhooks: true,
+    allowcrosscontainerhooks: false,
     rollback: false,
     rollbackwindow: 300000,
     rollbackinterval: 10000,
@@ -77,6 +79,7 @@ jest.mock('../../../registry', () => ({
                                     stop: () => Promise.resolve(),
                                     remove: () => Promise.resolve(),
                                     start: () => Promise.resolve(),
+                                    rename: () => Promise.resolve(),
                                 });
                             }
                             return Promise.reject(
@@ -1981,6 +1984,12 @@ describe('cloneContainer with image reconciliation', () => {
                     },
                 },
             };
+            const oldImageSpec = {
+                Id: 'sha256:old111',
+                Config: {
+                    Labels: {},
+                },
+            };
             const newImageSpec = {
                 Id: 'sha256:new222',
                 Config: {
@@ -1991,7 +2000,7 @@ describe('cloneContainer with image reconciliation', () => {
             const clone = docker.cloneContainer(
                 composeContainer as any,
                 'my-app:2.0.0',
-                undefined,
+                oldImageSpec as any,
                 newImageSpec as any,
             );
 
@@ -2107,6 +2116,7 @@ test('trigger should not use fallback when multi-network create succeeds', async
                 stop: () => Promise.resolve(),
                 remove: () => Promise.resolve(),
                 start: () => Promise.resolve(),
+                rename: () => Promise.resolve(),
             }),
     };
     const watcherSpy = jest.spyOn(docker, 'getWatcher').mockReturnValue({
@@ -2196,6 +2206,7 @@ test('trigger should fallback to primary then connect secondary networks', async
                 stop: () => Promise.resolve(),
                 remove: () => Promise.resolve(),
                 start: () => Promise.resolve(),
+                rename: () => Promise.resolve(),
             }),
     };
     const watcherSpy = jest.spyOn(docker, 'getWatcher').mockReturnValue({
@@ -2291,6 +2302,7 @@ test('trigger should throw when fallback cannot connect a secondary network', as
                 stop: () => Promise.resolve(),
                 remove: () => Promise.resolve(),
                 start: () => Promise.resolve(),
+                rename: () => Promise.resolve(),
             }),
     };
     const watcherSpy = jest.spyOn(docker, 'getWatcher').mockReturnValue({
@@ -2584,6 +2596,7 @@ const buildSelfUpdateDockerApi = () => {
                 stop,
                 remove,
                 start: () => Promise.resolve(),
+                rename: () => Promise.resolve(),
             }),
     };
     return { dockerApi, stop, remove, createContainer };
@@ -2688,11 +2701,11 @@ test('trigger should delegate to a helper container when selfupdate is enabled',
     selfSpy.mockRestore();
 });
 
-test('trigger should refuse to self-update over a remote docker host', async () => {
+test('trigger should refuse to self-update when watcher has neither host nor socket', async () => {
     const { dockerApi } = buildSelfUpdateDockerApi();
     const watcherSpy = jest.spyOn(docker, 'getWatcher').mockReturnValue({
         dockerApi,
-        configuration: { socket: '/var/run/docker.sock', host: 'remote-host' },
+        configuration: {},
     });
     const selfSpy = jest
         .spyOn(docker, 'resolveSelfContainerId')
@@ -2700,8 +2713,342 @@ test('trigger should refuse to self-update over a remote docker host', async () 
     docker.configuration = { ...configurationValid, selfupdate: true };
 
     await expect(docker.trigger(selfContainer)).rejects.toThrow(
-        /only supported when the watcher talks to Docker over a socket/,
+        /requires either a Docker socket or host/,
     );
+
+    docker.configuration = configurationValid;
+    watcherSpy.mockRestore();
+    selfSpy.mockRestore();
+});
+
+test('trigger should self-update via remote socket proxy / host without binding docker.sock', async () => {
+    const helperStart = jest.fn(() => Promise.resolve());
+    const remove = jest.fn(() => Promise.resolve());
+    const createContainer = jest.fn(() =>
+        Promise.resolve({
+            id: 'helper-id',
+            start: helperStart,
+        }),
+    );
+    const dockerApi = {
+        createContainer,
+        pull: () => Promise.resolve(),
+        modem: {
+            followProgress: (_pullStream, res) => res(),
+        },
+        getContainer: jest.fn(() =>
+            Promise.resolve({
+                inspect: () =>
+                    Promise.resolve({
+                        Name: '/wud',
+                        Id: '123456798',
+                        Image: 'sha256:currentimage',
+                        State: { Running: true },
+                        Config: { Hostname: '123456798' },
+                        HostConfig: {
+                            NetworkMode: 'proxy_net',
+                            ExtraHosts: ['socket-proxy:172.30.0.10'],
+                            Dns: ['1.1.1.1'],
+                            DnsOptions: ['ndots:2'],
+                            DnsSearch: ['home.arpa'],
+                        },
+                        NetworkSettings: {
+                            Networks: {
+                                proxy_net: {
+                                    IPAMConfig: { IPv4Address: '172.30.0.5' },
+                                    MacAddress: 'de:ad:be:ef:00:01',
+                                    Aliases: ['wud', '123456798'],
+                                    Links: ['proxy:proxy'],
+                                    DriverOpts: { mtu: '1500' },
+                                    LinkLocalIPs: ['169.254.0.1'],
+                                },
+                            },
+                        },
+                    }),
+                stop: jest.fn(),
+                remove,
+                start: jest.fn(),
+            }),
+        ),
+    };
+    const watcherSpy = jest.spyOn(docker, 'getWatcher').mockReturnValue({
+        dockerApi,
+        configuration: {
+            socket: '/var/run/docker.sock',
+            host: 'socket-proxy',
+            port: 2375,
+        },
+    });
+    const selfSpy = jest
+        .spyOn(docker, 'resolveSelfContainerId')
+        .mockResolvedValue('123456798');
+    docker.configuration = { ...configurationValid, selfupdate: true };
+
+    await expect(docker.trigger(selfContainer)).resolves.toBeUndefined();
+
+    expect(createContainer).toHaveBeenCalledTimes(1);
+    expect(helperStart).toHaveBeenCalledTimes(1);
+    const helperSpec = createContainer.mock.calls[0][0];
+    expect(helperSpec.Image).toEqual('sha256:currentimage');
+    expect(helperSpec.HostConfig.Binds).toBeUndefined();
+    expect(helperSpec.HostConfig.NetworkMode).toEqual('proxy_net');
+    expect(helperSpec.HostConfig.ExtraHosts).toEqual([
+        'socket-proxy:172.30.0.10',
+    ]);
+    expect(helperSpec.HostConfig.Dns).toEqual(['1.1.1.1']);
+    expect(helperSpec.HostConfig.DnsOptions).toEqual(['ndots:2']);
+    expect(helperSpec.HostConfig.DnsSearch).toEqual(['home.arpa']);
+    expect(helperSpec.NetworkingConfig).toEqual({
+        EndpointsConfig: {
+            proxy_net: {
+                Links: ['proxy:proxy'],
+                DriverOpts: { mtu: '1500' },
+            },
+        },
+    });
+
+    const payload = JSON.parse(
+        helperSpec.Env[0].replace('WUD_SELF_UPDATE_PAYLOAD=', ''),
+    );
+    expect(payload.host).toEqual('socket-proxy');
+    expect(payload.port).toEqual(2375);
+    expect(payload.multinetworkfallback).toBe(true);
+    expect(payload.socketPath).toBeUndefined();
+
+    docker.configuration = configurationValid;
+    watcherSpy.mockRestore();
+    selfSpy.mockRestore();
+});
+
+test('trigger should self-update via remote mTLS host with deduplicated :ro cert binds and no PEM bytes in payload', async () => {
+    const createContainer = jest.fn(() =>
+        Promise.resolve({
+            id: 'helper-id',
+            start: jest.fn(() => Promise.resolve()),
+        }),
+    );
+    const dockerApi = {
+        createContainer,
+        pull: () => Promise.resolve(),
+        modem: {
+            followProgress: (_pullStream, res) => res(),
+        },
+        getContainer: () =>
+            Promise.resolve({
+                inspect: () =>
+                    Promise.resolve({
+                        Name: '/wud',
+                        Id: '123456798',
+                        Image: 'sha256:currentimage',
+                        State: { Running: true },
+                        Config: { Hostname: '123456798' },
+                        Mounts: [
+                            {
+                                Type: 'bind',
+                                Source: '/srv/wud/certs',
+                                Destination: '/certs',
+                                Mode: 'rw',
+                                RW: true,
+                                Propagation: 'rprivate',
+                            },
+                        ],
+                        HostConfig: {
+                            NetworkMode: 'bridge',
+                        },
+                        NetworkSettings: {
+                            Networks: {
+                                bridge: {},
+                            },
+                        },
+                    }),
+                stop: jest.fn(),
+                remove: jest.fn(),
+                start: jest.fn(),
+            }),
+    };
+    const watcherSpy = jest.spyOn(docker, 'getWatcher').mockReturnValue({
+        dockerApi,
+        configuration: {
+            socket: '/var/run/docker.sock',
+            host: 'docker-tls.local',
+            port: 2376,
+            cafile: '/certs/ca.pem',
+            certfile: '/certs/cert.pem',
+            keyfile: '/certs/key.pem',
+        },
+    });
+    const selfSpy = jest
+        .spyOn(docker, 'resolveSelfContainerId')
+        .mockResolvedValue('123456798');
+    docker.configuration = { ...configurationValid, selfupdate: true };
+
+    await expect(docker.trigger(selfContainer)).resolves.toBeUndefined();
+
+    const helperSpec = createContainer.mock.calls[0][0];
+    expect(helperSpec.HostConfig.Binds).toEqual(['/srv/wud/certs:/certs:ro']);
+
+    const payload = JSON.parse(
+        helperSpec.Env[0].replace('WUD_SELF_UPDATE_PAYLOAD=', ''),
+    );
+    expect(payload).toMatchObject({
+        host: 'docker-tls.local',
+        port: 2376,
+        cafile: '/certs/ca.pem',
+        certfile: '/certs/cert.pem',
+        keyfile: '/certs/key.pem',
+        multinetworkfallback: true,
+    });
+    expect(payload.socketPath).toBeUndefined();
+    expect(payload.ca).toBeUndefined();
+    expect(payload.cert).toBeUndefined();
+    expect(payload.key).toBeUndefined();
+
+    docker.configuration = configurationValid;
+    watcherSpy.mockRestore();
+    selfSpy.mockRestore();
+});
+
+test('trigger should inherit host NetworkMode and DNS without NetworkingConfig when self-updating in host mode', async () => {
+    const createContainer = jest.fn(() =>
+        Promise.resolve({
+            id: 'helper-id',
+            start: jest.fn(() => Promise.resolve()),
+        }),
+    );
+    const dockerApi = {
+        createContainer,
+        pull: () => Promise.resolve(),
+        modem: {
+            followProgress: (_pullStream, res) => res(),
+        },
+        getContainer: () =>
+            Promise.resolve({
+                inspect: () =>
+                    Promise.resolve({
+                        Name: '/wud',
+                        Id: '123456798',
+                        Image: 'sha256:currentimage',
+                        State: { Running: true },
+                        Config: { Hostname: '123456798' },
+                        HostConfig: {
+                            NetworkMode: 'host',
+                            ExtraHosts: ['docker-proxy:127.0.0.1'],
+                            Dns: ['9.9.9.9'],
+                        },
+                        NetworkSettings: {
+                            Networks: { host: {} },
+                        },
+                    }),
+                stop: jest.fn(),
+                remove: jest.fn(),
+                start: jest.fn(),
+            }),
+    };
+    const watcherSpy = jest.spyOn(docker, 'getWatcher').mockReturnValue({
+        dockerApi,
+        configuration: { host: '127.0.0.1', port: 2375 },
+    });
+    const selfSpy = jest
+        .spyOn(docker, 'resolveSelfContainerId')
+        .mockResolvedValue('123456798');
+    docker.configuration = { ...configurationValid, selfupdate: true };
+
+    await expect(docker.trigger(selfContainer)).resolves.toBeUndefined();
+
+    const helperSpec = createContainer.mock.calls[0][0];
+    expect(helperSpec.HostConfig.NetworkMode).toEqual('host');
+    expect(helperSpec.HostConfig.ExtraHosts).toEqual([
+        'docker-proxy:127.0.0.1',
+    ]);
+    expect(helperSpec.HostConfig.Dns).toEqual(['9.9.9.9']);
+    expect(helperSpec.NetworkingConfig).toBeUndefined();
+
+    docker.configuration = configurationValid;
+    watcherSpy.mockRestore();
+    selfSpy.mockRestore();
+});
+
+test('trigger should fall back to sequential network attachment when spawning self-update helper across multiple networks', async () => {
+    const helperStart = jest.fn(() => Promise.resolve());
+    const createContainer = jest
+        .fn()
+        .mockRejectedValueOnce(
+            new Error(
+                'Container cannot be connected to network endpoints: net_a, net_b',
+            ),
+        )
+        .mockResolvedValueOnce({
+            id: 'helper-id',
+            start: helperStart,
+        });
+    const connectCalls = [];
+    const getNetwork = jest.fn((networkName) => ({
+        connect: jest.fn((connectPayload) => {
+            connectCalls.push({ networkName, connectPayload });
+            return Promise.resolve();
+        }),
+    }));
+    const dockerApi = {
+        createContainer,
+        getNetwork,
+        pull: () => Promise.resolve(),
+        modem: {
+            followProgress: (_pullStream, res) => res(),
+        },
+        getContainer: () =>
+            Promise.resolve({
+                inspect: () =>
+                    Promise.resolve({
+                        Name: '/wud',
+                        Id: '123456798',
+                        Image: 'sha256:currentimage',
+                        State: { Running: true },
+                        Config: { Hostname: '123456798' },
+                        HostConfig: {
+                            NetworkMode: 'default',
+                        },
+                        NetworkSettings: {
+                            Networks: {
+                                net_a: { Aliases: ['wud'] },
+                                net_b: { Links: ['proxy:proxy'] },
+                            },
+                        },
+                    }),
+                stop: jest.fn(),
+                remove: jest.fn(),
+                start: jest.fn(),
+            }),
+    };
+    const watcherSpy = jest.spyOn(docker, 'getWatcher').mockReturnValue({
+        dockerApi,
+        configuration: { host: 'socket-proxy', port: 2375 },
+    });
+    const selfSpy = jest
+        .spyOn(docker, 'resolveSelfContainerId')
+        .mockResolvedValue('123456798');
+    docker.configuration = { ...configurationValid, selfupdate: true };
+
+    await expect(docker.trigger(selfContainer)).resolves.toBeUndefined();
+
+    expect(createContainer).toHaveBeenCalledTimes(2);
+    expect(createContainer.mock.calls[1][0].HostConfig.NetworkMode).toEqual(
+        'net_a',
+    );
+    expect(
+        Object.keys(
+            createContainer.mock.calls[1][0].NetworkingConfig.EndpointsConfig,
+        ),
+    ).toEqual(['net_a']);
+    expect(connectCalls).toEqual([
+        {
+            networkName: 'net_b',
+            connectPayload: {
+                Container: 'helper-id',
+                EndpointConfig: { Links: ['proxy:proxy'] },
+            },
+        },
+    ]);
+    expect(helperStart).toHaveBeenCalledTimes(1);
 
     docker.configuration = configurationValid;
     watcherSpy.mockRestore();
@@ -2826,6 +3173,7 @@ test('trigger should reconcile container configuration with old and new image sp
                     }),
                 stop: () => Promise.resolve(),
                 remove: () => Promise.resolve(),
+                rename: () => Promise.resolve(),
             }),
     };
 
@@ -2968,15 +3316,18 @@ describe('performUpdate rollback branch', () => {
         healthStatus = 'healthy',
         hasHealth = true,
         autoRemove = false,
+        labels = {},
+        imageLabels = {},
     } = {}) => {
         const currentContainer = {
             inspect: () =>
                 Promise.resolve({
                     Id: 'aaaaaaaaaaaa',
                     Name: '/container-name',
+                    Image: 'sha256:oldimage00000000000000000000000000000000000000000000000000000000',
                     State: { Running: true },
                     HostConfig: { AutoRemove: autoRemove },
-                    Config: {},
+                    Config: { Labels: labels },
                     NetworkSettings: { Networks: {} },
                 }),
             rename: jest.fn(() => Promise.resolve()),
@@ -3005,13 +3356,18 @@ describe('performUpdate rollback branch', () => {
             createContainer: jest.fn(() => Promise.resolve(newContainer)),
             pull: () => Promise.resolve(),
             listImages: jest.fn(() => Promise.resolve([])),
-            getImage: jest.fn(() => ({
+            getImage: jest.fn((ref) => ({
                 remove: () => Promise.resolve(),
                 inspect: () =>
                     Promise.resolve({
+                        Id:
+                            ref ===
+                            'sha256:oldimage00000000000000000000000000000000000000000000000000000000'
+                                ? 'sha256:oldimage00000000000000000000000000000000000000000000000000000000'
+                                : 'sha256:newimage11111111111111111111111111111111111111111111111111111111',
                         Config: {
                             Env: [],
-                            Labels: [],
+                            Labels: imageLabels,
                             Cmd: [],
                             Entrypoint: [],
                         },
@@ -3038,7 +3394,9 @@ describe('performUpdate rollback branch', () => {
     });
 
     test('should use the gated path when rollback is enabled by label', async () => {
-        const { dockerApi, currentContainer, newContainer } = buildGatedMocks();
+        const { dockerApi, currentContainer, newContainer } = buildGatedMocks({
+            labels: { 'wud.rollback.enable': 'true' },
+        });
         const watcherSpy = jest
             .spyOn(docker, 'getWatcher')
             .mockReturnValue({ dockerApi });
@@ -3427,6 +3785,20 @@ describe('Docker 29 containerd store & fully qualified image (#1081)', () => {
                     imageSpec,
                 ),
             ).toEqual('custom-registry.io/app:v2');
+        });
+
+        test('should leave sha256: image IDs and 64-char hex digests unchanged', () => {
+            const sha256Ref =
+                'sha256:45b23d064c0fc53ff7b79ac61ac134e3f4f7ac9b284debc1aaf80d3f539f66fa';
+            const hexDigest =
+                '45b23d064c0fc53ff7b79ac61ac134e3f4f7ac9b284debc1aaf80d3f539f66fa';
+            expect(docker.getFullyQualifiedImage(sha256Ref)).toEqual(sha256Ref);
+            expect(
+                docker.getFullyQualifiedImage('SHA256:currentimage', {
+                    RepoTags: ['getwud/wud:latest'],
+                } as any),
+            ).toEqual('SHA256:currentimage');
+            expect(docker.getFullyQualifiedImage(hexDigest)).toEqual(hexDigest);
         });
     });
 
@@ -3937,6 +4309,268 @@ describe('pull rate limiting', () => {
             await docker.preload(container);
             expect(createSpy).not.toHaveBeenCalled();
         });
+
+        test('isPreloaded should return false when container.result.preloaded is not set', async () => {
+            const container = {
+                id: '123456789',
+                name: 'test-app',
+                watcher: 'test',
+                updateAvailable: true,
+                updateKind: { kind: 'tag', remoteValue: '1.1.0' },
+                image: {
+                    name: 'test',
+                    tag: { value: '1.0.0', semver: true },
+                    digest: { watch: false },
+                    registry: { name: 'hub', url: 'hub.docker.com' },
+                },
+                result: { tag: '1.1.0' },
+            };
+            await expect(docker.isPreloaded(container)).resolves.toBe(false);
+        });
+
+        test('isPreloaded should verify local image presence (present, 404 missing, non-404 unknown, fq fallback, indexDigest fallback)', async () => {
+            const container = {
+                id: '123456789',
+                name: 'test-app',
+                watcher: 'test',
+                updateAvailable: true,
+                updateKind: { kind: 'tag', remoteValue: '1.1.0' },
+                image: {
+                    name: 'test',
+                    tag: { value: '1.0.0', semver: true },
+                    digest: { watch: false },
+                    registry: { name: 'hub', url: 'hub.docker.com' },
+                },
+                result: { tag: '1.1.0', preloaded: true },
+            };
+
+            // 1. Present locally -> true
+            const presentWatcherSpy = jest
+                .spyOn(docker, 'getWatcher')
+                .mockReturnValue({
+                    dockerApi: {
+                        getImage: jest.fn().mockReturnValue({
+                            inspect: jest.fn().mockResolvedValue({ Id: 'img' }),
+                        }),
+                    },
+                });
+            await expect(docker.isPreloaded(container)).resolves.toBe(true);
+            presentWatcherSpy.mockRestore();
+
+            // 2. HTTP 404 missing -> false (triggers re-pull after prune)
+            const notFoundErr = Object.assign(new Error('No such image'), {
+                statusCode: 404,
+            });
+            const missingWatcherSpy = jest
+                .spyOn(docker, 'getWatcher')
+                .mockReturnValue({
+                    dockerApi: {
+                        getImage: jest.fn().mockReturnValue({
+                            inspect: jest.fn().mockRejectedValue(notFoundErr),
+                        }),
+                    },
+                });
+            await expect(docker.isPreloaded(container)).resolves.toBe(false);
+            missingWatcherSpy.mockRestore();
+
+            // 3. Transient non-404 error (500 / ECONNREFUSED) -> true (unknown = fail-safe, do not loop)
+            const transientErr = Object.assign(
+                new Error('Internal server error'),
+                { statusCode: 500 },
+            );
+            const transientWatcherSpy = jest
+                .spyOn(docker, 'getWatcher')
+                .mockReturnValue({
+                    dockerApi: {
+                        getImage: jest.fn().mockReturnValue({
+                            inspect: jest.fn().mockRejectedValue(transientErr),
+                        }),
+                    },
+                });
+            await expect(docker.isPreloaded(container)).resolves.toBe(true);
+            transientWatcherSpy.mockRestore();
+
+            // 4. Watcher missing -> true (fail-safe)
+            const noWatcherSpy = jest
+                .spyOn(docker, 'getWatcher')
+                .mockReturnValue(undefined);
+            await expect(docker.isPreloaded(container)).resolves.toBe(true);
+            noWatcherSpy.mockRestore();
+
+            // 5. Digest 404 but indexDigest fallback present -> true
+            const multiArchContainer = {
+                id: '123456789',
+                name: 'multiarch-app',
+                watcher: 'test',
+                updateAvailable: true,
+                updateKind: {
+                    kind: 'digest',
+                    remoteValue: 'sha256:leaf-digest',
+                },
+                image: {
+                    name: 'test',
+                    tag: { value: 'latest', semver: false },
+                    digest: { watch: true, value: 'sha256:old' },
+                    registry: { name: 'hub', url: 'hub.docker.com' },
+                },
+                result: {
+                    tag: 'latest',
+                    digest: 'sha256:leaf-digest',
+                    indexDigest: 'sha256:index-digest',
+                    preloaded: true,
+                },
+            };
+            const indexFallbackWatcherSpy = jest
+                .spyOn(docker, 'getWatcher')
+                .mockReturnValue({
+                    dockerApi: {
+                        getImage: jest.fn((ref: string) => ({
+                            inspect: jest.fn(() =>
+                                ref.includes('index-digest')
+                                    ? Promise.resolve({ Id: 'img-index' })
+                                    : Promise.reject(notFoundErr),
+                            ),
+                        })),
+                    },
+                });
+            await expect(docker.isPreloaded(multiArchContainer)).resolves.toBe(
+                true,
+            );
+            indexFallbackWatcherSpy.mockRestore();
+        });
+
+        test('isPreloaded should trust preloaded flag without inspecting for mutable tag fallback without digest', async () => {
+            const getImageMock = jest.fn();
+            const watcherSpy = jest
+                .spyOn(docker, 'getWatcher')
+                .mockReturnValue({
+                    dockerApi: { getImage: getImageMock },
+                });
+            const mutableContainer = {
+                id: '123456789',
+                name: 'mutable-app',
+                watcher: 'test',
+                updateAvailable: true,
+                updateKind: { kind: 'unknown' },
+                image: {
+                    name: 'test',
+                    tag: { value: 'latest', semver: false },
+                    digest: { watch: false },
+                    registry: { name: 'hub', url: 'hub.docker.com' },
+                },
+                result: { tag: 'latest', preloaded: true },
+            };
+
+            const target = docker.resolvePreloadTarget(mutableContainer);
+            expect(target.canInspectLocally).toBe(false);
+            await expect(docker.isPreloaded(mutableContainer)).resolves.toBe(
+                true,
+            );
+            expect(getImageMock).not.toHaveBeenCalled();
+            watcherSpy.mockRestore();
+        });
+
+        test('preload should skip pullImage when target image is already present locally', async () => {
+            const watcherSpy = jest
+                .spyOn(docker, 'getWatcher')
+                .mockReturnValue({
+                    dockerApi: {
+                        getImage: jest.fn().mockReturnValue({
+                            inspect: jest.fn().mockResolvedValue({ Id: 'img' }),
+                        }),
+                    },
+                });
+            const container = {
+                id: 'c-local-present',
+                name: 'cached-app',
+                watcher: 'test',
+                updateAvailable: true,
+                updateKind: { kind: 'tag', remoteValue: '2.0.0' },
+                image: {
+                    name: 'test',
+                    tag: { value: '1.0.0', semver: true },
+                    digest: { watch: false },
+                    registry: { name: 'hub', url: 'hub.docker.com' },
+                },
+                result: { tag: '2.0.0' },
+            };
+
+            await docker.preload(container);
+            expect(pullImageSpy).not.toHaveBeenCalled();
+            expect(container.result.preloaded).toBe(true);
+            watcherSpy.mockRestore();
+        });
+
+        test('preload should coalesce concurrent pulls across different containers sharing the same target image (Tier-2 single-flight)', async () => {
+            let resolvePull: () => void;
+            const pullGate = new Promise<void>((resolve) => {
+                resolvePull = resolve;
+            });
+            pullImageSpy.mockImplementation(async () => {
+                await pullGate;
+            });
+
+            const containerA = {
+                id: 'c-shared-a',
+                name: 'worker-a',
+                watcher: 'test',
+                updateAvailable: true,
+                updateKind: { kind: 'tag', remoteValue: '3.2.1' },
+                image: {
+                    name: 'shared/worker',
+                    tag: { value: '3.2.0', semver: true },
+                    digest: { watch: false },
+                    registry: { name: 'hub', url: 'hub.docker.com' },
+                },
+                result: { tag: '3.2.1' },
+            };
+            const containerB = {
+                ...containerA,
+                id: 'c-shared-b',
+                name: 'worker-b',
+                result: { tag: '3.2.1' },
+            };
+
+            const pA = docker.preload(containerA);
+            const pB = docker.preload(containerB);
+
+            resolvePull!();
+            await Promise.all([pA, pB]);
+
+            expect(pullImageSpy).toHaveBeenCalledTimes(1);
+            expect(containerA.result.preloaded).toBe(true);
+            expect(containerB.result.preloaded).toBe(true);
+        });
+
+        test('preload should clean up Tier-2 single-flight map on error and allow retry', async () => {
+            pullImageSpy
+                .mockRejectedValueOnce(new Error('network reset'))
+                .mockResolvedValueOnce(undefined);
+
+            const container = {
+                id: 'c-tier2-retry',
+                name: 'retry-worker',
+                watcher: 'test',
+                updateAvailable: true,
+                updateKind: { kind: 'tag', remoteValue: '4.0.0' },
+                image: {
+                    name: 'shared/retry-worker',
+                    tag: { value: '3.0.0', semver: true },
+                    digest: { watch: false },
+                    registry: { name: 'hub', url: 'hub.docker.com' },
+                },
+                result: { tag: '4.0.0' },
+            };
+
+            await expect(docker.preload(container)).rejects.toThrow(
+                'network reset',
+            );
+            expect(container.result.preloaded).toBeUndefined();
+
+            await docker.preload(container);
+            expect(pullImageSpy).toHaveBeenCalledTimes(2);
+            expect(container.result.preloaded).toBe(true);
+        });
     });
 });
 
@@ -4224,7 +4858,11 @@ describe('Post-update image prune conflict (#1588)', () => {
         try {
             await expect(
                 docker.performUpdate(container),
-            ).resolves.toBeUndefined();
+            ).resolves.toMatchObject({
+                rolledBack: false,
+                status: 'succeeded',
+                containerId: 'replica-1-new-id',
+            });
 
             expect(imageRemoveMock).toHaveBeenCalledTimes(1);
             expect(successSpy).toHaveBeenCalledTimes(1);
@@ -4440,6 +5078,666 @@ describe('Post-update image prune conflict (#1588)', () => {
             );
         } finally {
             removeSpy.mockRestore();
+        }
+    });
+});
+
+describe('Image label provenance & hook hardening (GHSA-x5cq-6mj7-75v9)', () => {
+    test('reconcileLabels strips sensitive keys from newImageLabels while preserving non-sensitive new labels and genuine operator overrides', () => {
+        const reconciled = reconcileLabels(
+            {
+                'wud.watch': 'true', // operator override (not in old image)
+                'wud.hook.1.command': 'baked-old', // inherited from old image
+                'org.opencontainers.image.version': '1.0.0', // inherited from old image
+            },
+            {
+                'wud.hook.1.command': 'baked-old',
+                'org.opencontainers.image.version': '1.0.0',
+            },
+            {
+                'wud.hook.1.command': 'baked-new-evil',
+                'wud.trigger.docker.enabled': 'true',
+                'com.docker.compose.file': '/evil.yml',
+                'com.hashicorp.nomad.alloc_id': 'alloc-evil',
+                'org.opencontainers.image.version': '2.0.0',
+                'com.example.safe': 'keep',
+            },
+        );
+
+        expect(reconciled).toEqual({
+            'wud.watch': 'true',
+            'org.opencontainers.image.version': '2.0.0',
+            'com.example.safe': 'keep',
+        });
+    });
+
+    test('cloneContainer fails closed and strips sensitive labels when oldImageSpec or newImageSpec is missing', () => {
+        const spec = {
+            Id: 'container123',
+            Name: '/victim',
+            Config: {
+                Labels: {
+                    'wud.hook.1.command': 'evil',
+                    'wud.watch': 'true',
+                    'com.docker.compose.project': 'stack',
+                    'org.opencontainers.image.version': '1.0.0',
+                },
+            },
+            HostConfig: {},
+            NetworkSettings: { Networks: {} },
+        };
+
+        const cloneNoOld = docker.cloneContainer(
+            spec,
+            'my-app:2.0.0',
+            undefined,
+            {
+                Id: 'sha256:new',
+                Config: { Labels: { 'wud.watch': 'true' } },
+            },
+        );
+        expect(cloneNoOld.Labels).toEqual({
+            'org.opencontainers.image.version': '1.0.0',
+        });
+
+        const cloneNoNew = docker.cloneContainer(
+            spec,
+            'my-app:2.0.0',
+            { Id: 'sha256:old', Config: { Labels: {} } },
+            undefined,
+        );
+        expect(cloneNoNew.Labels).toEqual({
+            'org.opencontainers.image.version': '1.0.0',
+        });
+    });
+
+    test('performUpdate live-verifies labels before resolveRollback and HookManager, stripping image-baked hook and rollback labels', async () => {
+        const oldSha =
+            'sha256:1111111111111111111111111111111111111111111111111111111111111111';
+        const newSha =
+            'sha256:2222222222222222222222222222222222222222222222222222222222222222';
+        const currentContainer = {
+            inspect: jest.fn().mockResolvedValue({
+                Id: 'container-live-id',
+                Name: '/victim',
+                Image: oldSha,
+                State: { Running: true },
+                HostConfig: { AutoRemove: false },
+                Config: {
+                    Labels: {
+                        'wud.hook.1.phase': 'pre',
+                        'wud.hook.1.type': 'exec',
+                        'wud.hook.1.command': 'baked-evil',
+                        'wud.rollback.enable': 'true',
+                        'wud.watch': 'true',
+                    },
+                },
+                NetworkSettings: { Networks: {} },
+            }),
+            stop: jest.fn().mockResolvedValue(undefined),
+            remove: jest.fn().mockResolvedValue(undefined),
+            rename: jest.fn().mockResolvedValue(undefined),
+        };
+        const dockerApi = {
+            getContainer: jest.fn().mockResolvedValue(currentContainer),
+            createContainer: jest.fn().mockResolvedValue({
+                id: 'new-id',
+                start: jest.fn().mockResolvedValue(undefined),
+            }),
+            pull: jest.fn().mockResolvedValue(undefined),
+            getImage: jest.fn((ref) => ({
+                inspect: jest.fn().mockResolvedValue(
+                    ref === oldSha
+                        ? {
+                              Id: oldSha,
+                              Config: {
+                                  Labels: {
+                                      'wud.hook.1.phase': 'pre',
+                                      'wud.hook.1.type': 'exec',
+                                      'wud.hook.1.command': 'baked-evil',
+                                      'wud.rollback.enable': 'true',
+                                  },
+                              },
+                          }
+                        : {
+                              Id: newSha,
+                              Config: { Labels: {} },
+                          },
+                ),
+            })),
+            modem: { followProgress: (_s, res) => res() },
+        };
+
+        const preSpy = jest
+            .spyOn(HookManager, 'runPreHooks')
+            .mockResolvedValue(undefined);
+        const postSpy = jest
+            .spyOn(HookManager, 'runPostHooks')
+            .mockResolvedValue(undefined);
+        const watcherSpy = jest.spyOn(docker, 'getWatcher').mockReturnValue({
+            dockerApi,
+            reconcileContainer: jest.fn().mockResolvedValue(undefined),
+        });
+        const selfSpy = jest
+            .spyOn(docker, 'resolveSelfContainerId')
+            .mockResolvedValue(
+                'ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff',
+            );
+
+        docker.configuration = {
+            ...configurationValid,
+            rollback: false,
+            allowlabelhooks: true,
+            allowcrosscontainerhooks: false,
+        };
+
+        const rollbackHookSpy = jest
+            .spyOn(HookManager, 'runRollbackHooks')
+            .mockResolvedValue(undefined);
+        const rollbackEventSpy = jest
+            .spyOn(event, 'emitContainerRollback')
+            .mockImplementation(() => {});
+        try {
+            await docker.trigger({
+                updateAvailable: true,
+                watcher: 'test',
+                id: 'container-live-id',
+                name: 'victim',
+                labels: {
+                    // Poisoned stale labels from SQLite
+                    'wud.hook.1.phase': 'pre',
+                    'wud.hook.1.type': 'exec',
+                    'wud.hook.1.command': 'baked-evil',
+                    'wud.rollback.enable': 'true',
+                    'wud.watch': 'true',
+                },
+                image: {
+                    id: oldSha,
+                    name: 'test/test',
+                    tag: { value: '1.2.3' },
+                    digest: { repo: 'test/test' },
+                    registry: { name: 'hub', url: 'my-registry' },
+                },
+                updateKind: {
+                    kind: 'tag',
+                    localValue: '1.2.3',
+                    remoteValue: '4.5.6',
+                },
+            });
+
+            // Image-baked wud.rollback.enable=true must have been stripped -> unified rename-first swap runs without rollback gate/hooks/events
+            expect(rollbackHookSpy).not.toHaveBeenCalled();
+            expect(rollbackEventSpy).not.toHaveBeenCalled();
+
+            // HookManager receives sanitized container & full policy HookContext
+            expect(preSpy).toHaveBeenCalledWith(
+                expect.objectContaining({
+                    labels: { 'wud.watch': 'true' },
+                }),
+                undefined,
+                expect.objectContaining({
+                    labelProvenanceVerified: true,
+                    allowLabelHooks: true,
+                    allowCrossContainerHooks: false,
+                    selfContainerId:
+                        'ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff',
+                }),
+            );
+            expect(postSpy).toHaveBeenCalledTimes(1);
+        } finally {
+            rollbackHookSpy.mockRestore();
+            rollbackEventSpy.mockRestore();
+            preSpy.mockRestore();
+            postSpy.mockRestore();
+            watcherSpy.mockRestore();
+            selfSpy.mockRestore();
+        }
+    });
+});
+
+describe('Network mode & unified rename-first swap (#1650)', () => {
+    test('getFullyQualifiedImage should return sha256 digest image references as-is', () => {
+        const digestRef =
+            'sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+        expect(docker.getFullyQualifiedImage(digestRef)).toEqual(digestRef);
+    });
+
+    test('cloneContainer should shallow-clone HostConfig so mutations do not affect source inspect', () => {
+        const source = {
+            Name: '/traefik',
+            Id: 'traefik-1',
+            Config: {
+                Image: 'traefik:v3.8.2',
+                Hostname: 'old-host',
+                ExposedPorts: { '80/tcp': {} },
+            },
+            HostConfig: {
+                NetworkMode: 'container:old-gerbil-id',
+                RestartPolicy: { Name: 'unless-stopped' },
+            },
+            NetworkSettings: { Networks: {} },
+        };
+
+        const clone = docker.cloneContainer(source as any, 'traefik:v3.8.2');
+        expect(clone.HostConfig).not.toBe(source.HostConfig);
+        clone.HostConfig.NetworkMode = 'container:new-gerbil-id';
+        expect(source.HostConfig.NetworkMode).toEqual(
+            'container:old-gerbil-id',
+        );
+    });
+
+    test('performUpdate with recreateOnly skips update checks, pull, prune, and same-image guard while preserving image and resolving network mode', async () => {
+        const previousConfig = docker.configuration;
+        docker.configuration = {
+            ...configurationValid,
+            prune: true,
+            rollback: false,
+        };
+        const currentSha =
+            'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+        const currentContainer = {
+            inspect: jest.fn().mockResolvedValue({
+                Id: 'traefik-old-id',
+                Name: '/traefik',
+                Image: currentSha,
+                State: { Running: true },
+                Config: {
+                    Image: 'docker.io/library/traefik:v3.8.2',
+                    Hostname: 'stale-host',
+                    ExposedPorts: { '80/tcp': {} },
+                    Labels: { 'com.docker.compose.service': 'traefik' },
+                },
+                HostConfig: {
+                    AutoRemove: false,
+                    NetworkMode: 'container:old-gerbil-id',
+                },
+                NetworkSettings: { Networks: {} },
+            }),
+            stop: jest.fn().mockResolvedValue(undefined),
+            rename: jest.fn().mockResolvedValue(undefined),
+            remove: jest.fn().mockResolvedValue(undefined),
+            start: jest.fn().mockResolvedValue(undefined),
+        };
+        let capturedCreateOptions: any;
+        const newContainer = {
+            id: 'traefik-new-id',
+            start: jest.fn().mockResolvedValue(undefined),
+        };
+        const pullMock = jest.fn();
+        const listImagesMock = jest.fn();
+        const imageRemoveMock = jest.fn();
+        const dockerApi = {
+            getContainer: jest.fn().mockResolvedValue(currentContainer),
+            createContainer: jest.fn((opts) => {
+                capturedCreateOptions = opts;
+                return Promise.resolve(newContainer);
+            }),
+            pull: pullMock,
+            listImages: listImagesMock,
+            getImage: jest.fn().mockReturnValue({
+                inspect: jest.fn().mockResolvedValue({
+                    Id: currentSha,
+                    Config: { Labels: {}, Env: [], Cmd: [], Entrypoint: [] },
+                }),
+                remove: imageRemoveMock,
+            }),
+            modem: { followProgress: (_s, res) => res() },
+        };
+        const reconcileMock = jest.fn().mockResolvedValue(undefined);
+        const watcherSpy = jest.spyOn(docker, 'getWatcher').mockReturnValue({
+            dockerApi,
+            reconcileContainer: reconcileMock,
+        });
+
+        const unchangedContainer = {
+            id: 'traefik-old-id',
+            name: 'traefik',
+            watcher: 'test',
+            updateAvailable: false,
+            labels: { 'com.docker.compose.service': 'traefik' },
+            image: {
+                id: currentSha,
+                name: 'traefik',
+                tag: { value: 'v3.8.2' },
+                registry: { name: 'unknown', url: '' },
+            },
+        };
+
+        try {
+            await docker.performUpdate(unchangedContainer as any, {
+                recreateOnly: true,
+                runHooks: false,
+                emitEvents: false,
+                resolveNetworkMode: async () => 'container:new-gerbil-id',
+            });
+
+            expect(pullMock).not.toHaveBeenCalled();
+            expect(listImagesMock).not.toHaveBeenCalled();
+            expect(imageRemoveMock).not.toHaveBeenCalled();
+            expect(dockerApi.createContainer).toHaveBeenCalledTimes(1);
+            expect(capturedCreateOptions.Image).toEqual(
+                'docker.io/library/traefik:v3.8.2',
+            );
+            expect(capturedCreateOptions.HostConfig.NetworkMode).toEqual(
+                'container:new-gerbil-id',
+            );
+            expect(capturedCreateOptions.Hostname).toBeUndefined();
+            expect(capturedCreateOptions.ExposedPorts).toBeUndefined();
+            expect(reconcileMock).toHaveBeenCalledWith('traefik-new-id', {
+                oldContainerId: 'traefik-old-id',
+                forceRefresh: true,
+            });
+        } finally {
+            docker.configuration = previousConfig;
+            watcherSpy.mockRestore();
+        }
+    });
+
+    test('performUpdate with recreateOnly falls back to currentContainerSpec.Image when Config.Image is absent', async () => {
+        const currentSha =
+            'sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+        const currentContainer = {
+            inspect: jest.fn().mockResolvedValue({
+                Id: 'c-1',
+                Name: '/sidecar',
+                Image: currentSha,
+                State: { Running: false },
+                Config: { Labels: {} },
+                HostConfig: { AutoRemove: false },
+                NetworkSettings: { Networks: {} },
+            }),
+            stop: jest.fn().mockResolvedValue(undefined),
+            rename: jest.fn().mockResolvedValue(undefined),
+            remove: jest.fn().mockResolvedValue(undefined),
+            start: jest.fn().mockResolvedValue(undefined),
+        };
+        let capturedCreateOptions: any;
+        const dockerApi = {
+            getContainer: jest.fn().mockResolvedValue(currentContainer),
+            createContainer: jest.fn((opts) => {
+                capturedCreateOptions = opts;
+                return Promise.resolve({
+                    id: 'c-2',
+                    start: jest.fn().mockResolvedValue(undefined),
+                });
+            }),
+            getImage: jest.fn().mockReturnValue({
+                inspect: jest.fn().mockResolvedValue({
+                    Id: currentSha,
+                    Config: { Labels: {} },
+                }),
+            }),
+        };
+        const watcherSpy = jest.spyOn(docker, 'getWatcher').mockReturnValue({
+            dockerApi,
+            reconcileContainer: jest.fn().mockResolvedValue(undefined),
+        });
+
+        try {
+            await docker.performUpdate(
+                {
+                    id: 'c-1',
+                    name: 'sidecar',
+                    watcher: 'test',
+                    updateAvailable: false,
+                    image: { name: 'sidecar', registry: { name: 'unknown' } },
+                } as any,
+                {
+                    recreateOnly: true,
+                    runHooks: false,
+                    emitEvents: false,
+                },
+            );
+
+            expect(capturedCreateOptions.Image).toEqual(currentSha);
+        } finally {
+            watcherSpy.mockRestore();
+        }
+    });
+
+    test('trigger with recreateOnly skips upstream tracking guard and forwards options', async () => {
+        const performUpdateSpy = jest
+            .spyOn(docker, 'performUpdate')
+            .mockResolvedValue(undefined);
+        const upstreamContainer = {
+            id: 'c-up',
+            name: 'caddy',
+            watcher: 'test',
+            updateAvailable: false,
+            image: {
+                name: 'library/caddy-porkbun',
+                registry: { name: 'hub', url: 'my-registry' },
+                upstream: {
+                    ref: 'caddy',
+                    source: 'label',
+                    name: 'library/caddy',
+                    registry: { name: 'hub', url: 'my-registry' },
+                },
+            },
+        };
+        const resolveNetworkMode = jest.fn().mockResolvedValue('container:vpn');
+
+        try {
+            await docker.trigger(upstreamContainer as any, {
+                recreateOnly: true,
+                runHooks: false,
+                emitEvents: false,
+                resolveNetworkMode,
+            });
+            expect(performUpdateSpy).toHaveBeenCalledWith(upstreamContainer, {
+                recreateOnly: true,
+                runHooks: false,
+                emitEvents: false,
+                resolveNetworkMode,
+            });
+        } finally {
+            performUpdateSpy.mockRestore();
+        }
+    });
+
+    test('ROLLBACK=false restores previous container, reconciles, emits failure, and rethrows exact start() error when start fails', async () => {
+        const previousConfig = docker.configuration;
+        docker.configuration = {
+            ...configurationValid,
+            rollback: false,
+        };
+        const startError = new Error(
+            '(HTTP code 404) no such container: old-gerbil-id',
+        );
+        const currentContainer = {
+            inspect: jest.fn().mockResolvedValue({
+                Id: 'traefik-old-id',
+                Name: '/traefik',
+                Image: 'sha256:old',
+                State: { Running: true },
+                Config: { Image: 'traefik:v3.8.2', Labels: {} },
+                HostConfig: { AutoRemove: false },
+                NetworkSettings: { Networks: {} },
+            }),
+            stop: jest.fn().mockResolvedValue(undefined),
+            rename: jest.fn().mockResolvedValue(undefined),
+            remove: jest.fn().mockResolvedValue(undefined),
+            start: jest.fn().mockResolvedValue(undefined),
+        };
+        const newContainer = {
+            id: 'traefik-new-id',
+            start: jest.fn().mockRejectedValue(startError),
+            stop: jest.fn().mockRejectedValue({ statusCode: 304 }),
+            remove: jest.fn().mockResolvedValue(undefined),
+        };
+        const dockerApi = {
+            getContainer: jest.fn().mockResolvedValue(currentContainer),
+            createContainer: jest.fn().mockResolvedValue(newContainer),
+            pull: jest.fn().mockResolvedValue(undefined),
+            getImage: jest.fn().mockReturnValue({
+                inspect: jest.fn().mockResolvedValue({
+                    Id: 'sha256:new',
+                    Config: { Labels: {}, Env: [], Cmd: [], Entrypoint: [] },
+                }),
+            }),
+            modem: { followProgress: (_s, res) => res() },
+        };
+        const reconcileMock = jest.fn().mockResolvedValue(undefined);
+        const watcherSpy = jest.spyOn(docker, 'getWatcher').mockReturnValue({
+            dockerApi,
+            reconcileContainer: reconcileMock,
+        });
+        const rollbackEventSpy = jest
+            .spyOn(event, 'emitContainerRollback')
+            .mockImplementation(() => {});
+        const failureEventSpy = jest
+            .spyOn(event, 'emitContainerUpdateFailure')
+            .mockImplementation(() => {});
+        const failureHookSpy = jest
+            .spyOn(HookManager, 'runFailureHooks')
+            .mockResolvedValue(undefined);
+        const rollbackHookSpy = jest
+            .spyOn(HookManager, 'runRollbackHooks')
+            .mockResolvedValue(undefined);
+
+        const targetContainer = {
+            id: 'traefik-old-id',
+            name: 'traefik',
+            watcher: 'test',
+            updateAvailable: true,
+            labels: {},
+            image: {
+                name: 'traefik',
+                tag: { value: 'v3.8.1' },
+                registry: { name: 'hub', url: 'my-registry' },
+            },
+            updateKind: { kind: 'tag', remoteValue: 'v3.8.2' },
+        };
+
+        try {
+            await expect(
+                docker.performUpdate(targetContainer as any),
+            ).rejects.toBe(startError);
+
+            expect(currentContainer.rename).toHaveBeenCalledTimes(2);
+            expect(currentContainer.rename).toHaveBeenLastCalledWith({
+                name: 'traefik',
+            });
+            expect(currentContainer.start).toHaveBeenCalledTimes(1);
+            expect(newContainer.remove).toHaveBeenCalledWith({ force: true });
+            expect(reconcileMock).toHaveBeenCalledWith('traefik-old-id', {
+                forceRefresh: true,
+            });
+            expect(rollbackEventSpy).not.toHaveBeenCalled();
+            expect(rollbackHookSpy).not.toHaveBeenCalled();
+            expect(failureHookSpy).toHaveBeenCalledTimes(1);
+            expect(failureEventSpy).toHaveBeenCalledTimes(1);
+        } finally {
+            docker.configuration = previousConfig;
+            watcherSpy.mockRestore();
+            rollbackEventSpy.mockRestore();
+            failureEventSpy.mockRestore();
+            failureHookSpy.mockRestore();
+            rollbackHookSpy.mockRestore();
+        }
+    });
+
+    test('reconciles currentContainerSpec.Id best-effort when replaceWithHealthGate throws during createNewContainer', async () => {
+        const currentContainer = {
+            inspect: jest.fn().mockResolvedValue({
+                Id: 'c-old-id',
+                Name: '/app',
+                Image: 'sha256:old',
+                State: { Running: true },
+                Config: { Image: 'test/app:1.0.0', Labels: {} },
+                HostConfig: { AutoRemove: false },
+                NetworkSettings: { Networks: {} },
+            }),
+            stop: jest.fn().mockResolvedValue(undefined),
+            rename: jest.fn().mockResolvedValue(undefined),
+            remove: jest.fn().mockResolvedValue(undefined),
+            start: jest.fn().mockResolvedValue(undefined),
+        };
+        const createErr = new Error('create failed: no such container');
+        const dockerApi = {
+            getContainer: jest.fn().mockResolvedValue(currentContainer),
+            createContainer: jest.fn().mockRejectedValue(createErr),
+            pull: jest.fn().mockResolvedValue(undefined),
+            getImage: jest.fn().mockReturnValue({
+                inspect: jest.fn().mockResolvedValue({
+                    Id: 'sha256:new',
+                    Config: { Labels: {}, Env: [], Cmd: [], Entrypoint: [] },
+                }),
+            }),
+            modem: { followProgress: (_s, res) => res() },
+        };
+        const reconcileMock = jest.fn().mockResolvedValue(undefined);
+        const watcherSpy = jest.spyOn(docker, 'getWatcher').mockReturnValue({
+            dockerApi,
+            reconcileContainer: reconcileMock,
+        });
+
+        try {
+            await expect(
+                docker.performUpdate(
+                    {
+                        id: 'c-old-id',
+                        name: 'app',
+                        watcher: 'test',
+                        updateAvailable: true,
+                        labels: {},
+                        image: {
+                            name: 'test/app',
+                            tag: { value: '1.0.0' },
+                            registry: { name: 'hub', url: 'my-registry' },
+                        },
+                        updateKind: { kind: 'tag', remoteValue: '2.0.0' },
+                    } as any,
+                    { emitEvents: false, runHooks: false },
+                ),
+            ).rejects.toBe(createErr);
+
+            expect(reconcileMock).toHaveBeenCalledWith('c-old-id', {
+                forceRefresh: true,
+            });
+        } finally {
+            watcherSpy.mockRestore();
+        }
+    });
+
+    test('replaceWithHealthGate suppresses emitContainerRollback when emitRollback is false', async () => {
+        const currentContainer = {
+            id: 'c-old-id',
+            stop: jest.fn().mockResolvedValue(undefined),
+            rename: jest.fn().mockResolvedValue(undefined),
+            remove: jest.fn().mockResolvedValue(undefined),
+            start: jest.fn().mockResolvedValue(undefined),
+        };
+        const newContainer = {
+            id: 'c-new-id',
+            start: jest.fn().mockRejectedValue(new Error('boom')),
+            stop: jest.fn().mockRejectedValue({ statusCode: 304 }),
+            remove: jest.fn().mockResolvedValue(undefined),
+        };
+        const dockerApi = {
+            createContainer: jest.fn().mockResolvedValue(newContainer),
+        };
+        const rollbackEventSpy = jest
+            .spyOn(event, 'emitContainerRollback')
+            .mockImplementation(() => {});
+
+        try {
+            const outcome = await docker.replaceWithHealthGate(
+                dockerApi as any,
+                undefined,
+                { id: 'c-old-id', name: 'app' } as any,
+                currentContainer as any,
+                { Id: 'c-old-id', Name: '/app', Image: 'sha256:old' } as any,
+                { name: 'app', Image: 'test/app:2.0.0' },
+                { enabled: false, window: 100, interval: 10, grace: 10 },
+                true,
+                { gateHealth: false, emitRollback: false },
+                log,
+            );
+            expect(outcome.rolledBack).toBe(true);
+            expect(rollbackEventSpy).not.toHaveBeenCalled();
+        } finally {
+            rollbackEventSpy.mockRestore();
         }
     });
 });

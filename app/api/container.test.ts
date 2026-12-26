@@ -4,6 +4,7 @@ import * as containerRouter from './container';
 import * as storeContainer from '../store/container';
 import * as registry from '../registry';
 import * as configuration from '../configuration';
+import * as event from '../event';
 
 jest.mock('../store/container', () => ({
     getContainer: jest.fn(),
@@ -22,6 +23,10 @@ jest.mock('../configuration', () => ({
     getServerConfiguration: jest.fn(() => ({
         feature: { delete: true },
     })),
+}));
+
+jest.mock('../event', () => ({
+    emitContainerReports: jest.fn(),
 }));
 
 function createTrigger(type, name, configuration) {
@@ -481,16 +486,24 @@ describe('API Container', () => {
         expect(res.body.message).toEqual('Container not found');
     });
 
-    test('should watch single container', async () => {
-        const mockWatchContainer = jest.fn().mockResolvedValue({
+    test('should watch the container with its refreshed tag filters and emit containerReports', async () => {
+        const report = {
             container: { id: 'container1', result: true },
-        });
+            changed: true,
+        };
+        const mockWatchContainer = jest.fn().mockResolvedValue(report);
+        const refreshedContainer = {
+            id: 'container1',
+            watcher: 'local',
+            includeTags: '^18$',
+        };
         const mockGetContainers = jest
             .fn()
-            .mockResolvedValue([{ id: 'container1' }]);
+            .mockResolvedValue([refreshedContainer]);
         (storeContainer.getContainer as jest.Mock).mockReturnValue({
             id: 'container1',
             watcher: 'local',
+            includeTags: '^19$',
         });
         (registry.getState as jest.Mock).mockReturnValue({
             watcher: {
@@ -504,10 +517,9 @@ describe('API Container', () => {
         const res = await request(app).post('/container1/watch');
         expect(res.status).toBe(200);
         expect(res.body).toEqual({ id: 'container1', result: true });
-        expect(mockWatchContainer).toHaveBeenCalledWith({
-            id: 'container1',
-            watcher: 'local',
-        });
+        expect(mockWatchContainer).toHaveBeenCalledWith(refreshedContainer);
+        expect(event.emitContainerReports).toHaveBeenCalledTimes(1);
+        expect(event.emitContainerReports).toHaveBeenCalledWith([report]);
     });
 
     test('should return 404 if single container no longer in watcher containers', async () => {

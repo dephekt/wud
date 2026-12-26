@@ -25,7 +25,6 @@ import {
   ref,
   computed,
   onMounted,
-  onUpdated,
   inject,
   getCurrentInstance,
   watch,
@@ -35,10 +34,19 @@ import { getUser } from "@/services/auth";
 import NavigationDrawer from "@/components/NavigationDrawer.vue";
 import LiveWatchHud from "@/components/LiveWatchHud.vue";
 import SnackBar from "@/components/SnackBar.vue";
-import { getServer } from "@/services/server";
+import {
+  ensureServerConfig,
+  setCurrentUser,
+} from "@/composables/useItemsPerPage";
 import { eventService } from "@/services/event";
 import { useRoute } from "vue-router";
 import { useTheme } from "vuetify";
+import {
+  applyThemePreference,
+  getStoredThemePreference,
+  isThemePreference,
+  storeThemePreference,
+} from "@/services/theme";
 
 export default defineComponent({
   components: {
@@ -49,9 +57,7 @@ export default defineComponent({
   setup() {
     const route = useRoute();
     const theme = useTheme();
-    if (localStorage.darkMode === "true") {
-      theme.global.name.value = "dark";
-    }
+    applyThemePreference(theme, getStoredThemePreference());
     const eventBus = inject("eventBus") as any;
     const instance = getCurrentInstance();
 
@@ -77,9 +83,16 @@ export default defineComponent({
 
     const onAuthenticated = (userData: any) => {
       user.value = userData;
-      if (userData?.preferences?.theme) {
-        theme.global.name.value = userData.preferences.theme;
-        localStorage.darkMode = String(userData.preferences.theme === "dark");
+      setCurrentUser(userData ?? null);
+      ensureServerConfig().then((config) => {
+        if (config && instance) {
+          instance.appContext.config.globalProperties.$serverConfig = config;
+        }
+      });
+      const preference = userData?.preferences?.theme;
+      if (isThemePreference(preference)) {
+        applyThemePreference(theme, preference);
+        storeThemePreference(preference);
       }
       eventService.connect();
     };
@@ -105,6 +118,7 @@ export default defineComponent({
     watch(route, async (newRoute) => {
       if (newRoute.name === 'login') {
         user.value = undefined;
+        setCurrentUser(null);
         eventService.disconnect();
       } else if (!user.value) {
         // Fallback auth check if user not set by router guard
@@ -123,18 +137,6 @@ export default defineComponent({
     watch(authenticated, (isAuthenticated) => {
       if (!isAuthenticated) {
         eventService.disconnect();
-      }
-    });
-
-    onUpdated(async () => {
-      if (
-        authenticated.value &&
-        instance &&
-        !instance.appContext.config.globalProperties.$serverConfig
-      ) {
-        const server = await getServer();
-        instance.appContext.config.globalProperties.$serverConfig =
-          server.configuration;
       }
     });
 

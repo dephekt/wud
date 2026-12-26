@@ -1,6 +1,17 @@
+import { ref } from 'vue';
 import { mount } from '@vue/test-utils';
 import ContainersView from '@/views/ContainersView.vue';
 import { eventService } from '@/services/event';
+import {
+  resetItemsPerPageState,
+  setCurrentUser,
+  setServerConfig,
+} from '@/composables/useItemsPerPage';
+import { updatePreferences } from '@/services/profile';
+
+jest.mock('@/services/profile', () => ({
+  updatePreferences: jest.fn(() => Promise.resolve(null)),
+}));
 
 // Mock the container service
 jest.mock('@/services/container', () => ({
@@ -34,16 +45,26 @@ const mockContainers = [
 
 describe('ContainersView', () => {
   let wrapper;
+  const mainRect = ref({ left: 56 });
 
   beforeEach(() => {
+    jest.clearAllMocks();
+    resetItemsPerPageState();
     const { getAllContainers } = require('@/services/container');
     getAllContainers.mockResolvedValue(mockContainers);
 
     wrapper = mount(ContainersView, {
       global: {
+        provide: { [Symbol.for('vuetify:layout')]: { mainRect } },
         stubs: {
           'container-filter': true,
-          'container-item': true
+          'v-navigation-drawer': { name: 'VNavigationDrawer', props: ['width'], template: '<div><slot /></div>' },
+          'container-item': true,
+          'v-data-table': {
+            name: 'VDataTable',
+            props: ['items', 'mobile'],
+            template: '<div><slot v-if="!items.length" name="no-data" /></div>',
+          }
         }
       }
     });
@@ -57,6 +78,62 @@ describe('ContainersView', () => {
   it('renders container filter and container items', () => {
     expect(wrapper.vm.containers).toHaveLength(2);
     expect(wrapper.vm.containersFiltered).toHaveLength(2);
+  });
+
+  it('keeps desktop columns and uses compact summary columns on phones', async () => {
+    expect(wrapper.vm.headers.map(({ key }) => key)).toEqual([
+      'watcher', 'registry', 'stack', 'displayName', 'currentVersion', 'update', 'actions',
+    ]);
+
+    const desktopWidth = window.innerWidth;
+    try {
+      window.innerWidth = 375;
+      window.dispatchEvent(new Event('resize'));
+      await wrapper.vm.$nextTick();
+      expect(wrapper.vm.headers.map(({ key }) => key)).toEqual([
+        'data-table-select', 'displayName', 'actions',
+      ]);
+
+      expect(wrapper.vm.headers.find(({ key }) => key === 'displayName').cellProps.class).toBe('compact-summary-cell');
+
+      await wrapper.setData({ groupByLabel: 'app', currentUser: { role: 'ro' } });
+      expect(wrapper.vm.headers.map(({ key }) => key)).toEqual([
+        'data-table-group', 'displayName', 'actions',
+      ]);
+    } finally {
+      window.innerWidth = desktopWidth;
+      window.dispatchEvent(new Event('resize'));
+    }
+  });
+
+  it('fits the detail drawer beside the phone rail and retains tablet and desktop widths', async () => {
+    const originalWidth = window.innerWidth;
+    try {
+      for (const [width, drawerWidth] of [[320, 264], [390, 334], [599, 543], [600, 600], [639, 639], [768, 640], [1440, 640]]) {
+        window.innerWidth = width;
+        window.dispatchEvent(new Event('resize'));
+        await wrapper.vm.$nextTick();
+        expect(wrapper.findComponent({ name: 'VDataTable' }).props('mobile')).toBe(false);
+        expect(wrapper.findComponent({ name: 'VNavigationDrawer' }).props('width')).toBe(drawerWidth);
+      }
+    } finally {
+      window.innerWidth = originalWidth;
+      window.dispatchEvent(new Event('resize'));
+    }
+  });
+
+  it('counts updates independently of the active filters', async () => {
+    await wrapper.setData({ watcherSelected: 'docker' });
+    expect(wrapper.vm.containersFiltered).toHaveLength(1);
+    expect(wrapper.vm.updateCount).toBe(1);
+  });
+
+  it('shows status for compact rows without an available update', () => {
+    expect(wrapper.vm.getCompactStatus({ updateAvailable: true })).toBeUndefined();
+    expect(wrapper.vm.getCompactStatus({})).toEqual({ label: 'Up to date' });
+    expect(wrapper.vm.getCompactStatus({ isCoolingDown: true })).toEqual({ label: 'Cooling down', color: 'info' });
+    expect(wrapper.vm.getCompactStatus({ snoozedVersion: '1.2.3' })).toEqual({ label: 'Snoozed (1.2.3)', color: 'warning' });
+    expect(wrapper.vm.getCompactStatus({ isSnoozed: true, snoozedVersion: ' ' })).toEqual({ label: 'Snoozed', color: 'warning' });
   });
 
   it('computes registries correctly', () => {
@@ -203,6 +280,7 @@ describe('ContainersView', () => {
     const push = jest.fn();
     const testWrapper = mount(ContainersView, {
       global: {
+        provide: { [Symbol.for('vuetify:layout')]: { mainRect } },
         stubs: { 'container-filter': true, 'container-item': true },
         mocks: { $router: { push } },
       },
@@ -486,10 +564,15 @@ describe('ContainersView', () => {
   });
 
   it('shows no containers message when list is empty', async () => {
+    expect(wrapper.text()).not.toContain('No containers found');
+
     wrapper.vm.containers = [];
     await wrapper.vm.$nextTick();
 
     expect(wrapper.vm.containersFiltered).toHaveLength(0);
+    expect(wrapper.text()).toContain('mdi-docker');
+    expect(wrapper.text()).toContain('No containers found');
+    expect(wrapper.text()).toContain('Try adjusting your filters');
   });
 
   describe('slide-over container drawer', () => {
@@ -517,6 +600,32 @@ describe('ContainersView', () => {
       expect(wrapper.vm.drawerOpen).toBe(true);
       expect(wrapper.vm.selectedContainer).toEqual(containerWithoutResult);
       expect(wrapper.vm.drawerTab).toBe('triggers');
+    });
+
+    it('keeps the full drawer heading on phones and retains desktop truncation', async () => {
+      const originalWidth = window.innerWidth;
+      const displayName = 'mock-container-'.repeat(12);
+      const watcher = 'mock-watcher-'.repeat(12);
+      try {
+        wrapper.vm.openContainerDrawer({ ...mockContainers[0], displayName, watcher });
+        for (const width of [320, 1440]) {
+          window.innerWidth = width;
+          window.dispatchEvent(new Event('resize'));
+          await wrapper.vm.$nextTick();
+
+          const heading = wrapper.get('.detail-heading');
+          const wording = heading.get('.detail-wording');
+          expect(wording.get('.text-subtitle-1').text()).toBe(displayName);
+          expect(wording.get('.text-caption').text()).toContain(watcher);
+          expect(heading.get('.detail-icon').classes().includes('mr-3')).toBe(width === 1440);
+          expect(wording.classes().includes('text-truncate')).toBe(width === 1440);
+          expect(wrapper.get('.detail-actions').find('[title="Close details"]').exists()).toBe(true);
+          expect(wrapper.get('.detail-tabs').exists()).toBe(true);
+        }
+      } finally {
+        window.innerWidth = originalWidth;
+        window.dispatchEvent(new Event('resize'));
+      }
     });
 
     it('handles onRowClick properly', () => {
@@ -636,10 +745,10 @@ describe('ContainersView', () => {
   });
 
   describe('items-per-page persistence', () => {
-    it('defaults itemsPerPage to 10 when not present in localStorage', () => {
-      localStorage.removeItem('itemsPerPage');
+    it('defaults itemsPerPage to 10 when neither user nor server config is set', () => {
       const testWrapper = mount(ContainersView, {
         global: {
+          provide: { [Symbol.for('vuetify:layout')]: { mainRect } },
           stubs: {
             'container-filter': true,
             'container-item': true,
@@ -650,27 +759,54 @@ describe('ContainersView', () => {
       testWrapper.unmount();
     });
 
-    it('initializes itemsPerPage from localStorage if present', () => {
-      localStorage.setItem('itemsPerPage', '25');
+    it('uses server configuration when user preference is not set (including -1 / All)', () => {
+      setServerConfig({ ui: { itemsperpage: -1 } });
       const testWrapper = mount(ContainersView, {
         global: {
+          provide: { [Symbol.for('vuetify:layout')]: { mainRect } },
           stubs: {
             'container-filter': true,
             'container-item': true,
           },
         },
       });
-      expect(testWrapper.vm.itemsPerPage).toBe(25);
+      expect(testWrapper.vm.itemsPerPage).toBe(-1);
       testWrapper.unmount();
-      localStorage.removeItem('itemsPerPage');
     });
 
-    it('persists itemsPerPage to localStorage when changed', async () => {
-      localStorage.removeItem('itemsPerPage');
+    it('prioritizes user preference over server configuration', () => {
+      setServerConfig({ ui: { itemsperpage: 25 } });
+      setCurrentUser({
+        id: 'u1',
+        username: 'alice',
+        role: 'rw',
+        provider: 'local',
+        preferences: { itemsPerPage: 100 },
+      });
+      const testWrapper = mount(ContainersView, {
+        global: {
+          provide: { [Symbol.for('vuetify:layout')]: { mainRect } },
+          stubs: {
+            'container-filter': true,
+            'container-item': true,
+          },
+        },
+      });
+      expect(testWrapper.vm.itemsPerPage).toBe(100);
+      testWrapper.unmount();
+    });
+
+    it('persists itemsPerPage via updatePreferences when changed', async () => {
+      (updatePreferences as jest.Mock).mockResolvedValue({
+        id: 'u1',
+        username: 'alice',
+        role: 'rw',
+        provider: 'local',
+        preferences: { itemsPerPage: 50 },
+      });
       wrapper.vm.itemsPerPage = 50;
       await wrapper.vm.$nextTick();
-      expect(localStorage.getItem('itemsPerPage')).toBe('50');
-      localStorage.removeItem('itemsPerPage');
+      expect(updatePreferences).toHaveBeenCalledWith({ itemsPerPage: 50 });
     });
   });
 
@@ -822,6 +958,7 @@ describe('ContainersView', () => {
 
       const testWrapper = mount(ContainersView, {
         global: {
+          provide: { [Symbol.for('vuetify:layout')]: { mainRect } },
           stubs: {
             'container-filter': true,
             'container-item': true,
@@ -925,6 +1062,7 @@ describe('ContainersView', () => {
     function mountWithSlotStubs() {
       return mount(ContainersView, {
         global: {
+          provide: { [Symbol.for('vuetify:layout')]: { mainRect } },
           stubs: {
             'container-filter': true,
             'container-item': true,
@@ -1476,6 +1614,210 @@ describe('ContainersView', () => {
 
       wrapper.vm.onRowClick({ target: { closest: () => null } }, { item: stackContainers[0] });
       expect(openSpy).toHaveBeenCalledWith(stackContainers[0]);
+    });
+  });
+
+  describe('one-click upstream source link & drawer quick-links (#1620)', () => {
+    function mountWithActionSlots() {
+      return mount(ContainersView, {
+        global: {
+          provide: { [Symbol.for('vuetify:layout')]: { mainRect } },
+          stubs: {
+            'container-filter': true,
+            'container-item': true,
+            'v-data-table': {
+              template: `
+                <div class="v-data-table">
+                  <div v-for="item in items" :key="item.id" class="table-row">
+                    <slot name="item.actions" :item="item" />
+                  </div>
+                </div>
+              `,
+              props: ['items'],
+            },
+            'v-list-item': {
+              template: '<div class="v-list-item" :data-title="title" :data-href="href" :data-rel="rel">{{ title }}<slot /></div>',
+              props: ['title', 'href', 'rel'],
+            },
+            'v-tooltip': {
+              template: '<div class="v-tooltip"><slot name="activator" :props="{}" /><slot /></div>',
+            },
+            'v-btn': {
+              template: '<a class="v-btn" :href="href"><slot /></a>',
+              props: ['href'],
+            },
+          },
+        },
+      });
+    }
+
+    it('getSafeExternalUrl allows http/https URLs and rejects unsafe or invalid values', () => {
+      expect(wrapper.vm.getSafeExternalUrl('https://github.com/getwud/wud')).toBe(
+        'https://github.com/getwud/wud',
+      );
+      expect(wrapper.vm.getSafeExternalUrl('  http://gitea.local:3000/org/repo  ')).toBe(
+        'http://gitea.local:3000/org/repo',
+      );
+      expect(wrapper.vm.getSafeExternalUrl('javascript:alert(1)')).toBeUndefined();
+      expect(wrapper.vm.getSafeExternalUrl('data:text/html,<h1>x</h1>')).toBeUndefined();
+      expect(wrapper.vm.getSafeExternalUrl('ssh://git@github.com/org/repo.git')).toBeUndefined();
+      expect(wrapper.vm.getSafeExternalUrl('not-a-url')).toBeUndefined();
+      expect(wrapper.vm.getSafeExternalUrl('   ')).toBeUndefined();
+      expect(wrapper.vm.getSafeExternalUrl(undefined)).toBeUndefined();
+    });
+
+    it('getUpstreamTooltip formats host/path, strips trailing slash, truncates long paths, and falls back safely', () => {
+      expect(wrapper.vm.getUpstreamTooltip('https://github.com/getwud/wud/')).toBe(
+        'Source code · github.com/getwud/wud',
+      );
+      expect(wrapper.vm.getUpstreamTooltip('https://example.com/')).toBe(
+        'Source code · example.com',
+      );
+      const longPathUrl =
+        'https://gitlab.com/very-long-organization/group/subgroup/deeply-nested-repository-name';
+      const tooltip = wrapper.vm.getUpstreamTooltip(longPathUrl);
+      expect(tooltip.startsWith('Source code · gitlab.com/')).toBe(true);
+      expect(tooltip.endsWith('…')).toBe(true);
+      expect(tooltip.replace('Source code · gitlab.com', '').length).toBeLessThanOrEqual(48);
+      expect(wrapper.vm.getUpstreamTooltip('javascript:alert(1)')).toBe('Source code');
+      expect(wrapper.vm.getUpstreamTooltip(undefined)).toBe('Source code');
+    });
+
+    it('renders 1-click source-link-btn in actions slot even when updateAvailable is false, keeps Source code in 3-dot menu, and omits when absent or unsafe', async () => {
+      const slotWrapper = mountWithActionSlots();
+      slotWrapper.vm.containers = [
+        {
+          id: 'c-with-source',
+          name: 'wud',
+          displayName: 'WUD',
+          watcher: 'local',
+          updateAvailable: false,
+          upstreamUrl: 'https://github.com/getwud/wud',
+          image: { registry: { name: 'ghcr' }, tag: { value: '9.10.0' } },
+        },
+        {
+          id: 'c-no-source',
+          name: 'redis',
+          displayName: 'Redis',
+          watcher: 'local',
+          updateAvailable: false,
+          image: { registry: { name: 'hub' }, tag: { value: '7.0' } },
+        },
+        {
+          id: 'c-unsafe-source',
+          name: 'bad',
+          displayName: 'Bad',
+          watcher: 'local',
+          updateAvailable: false,
+          upstreamUrl: 'javascript:alert(1)',
+          image: { registry: { name: 'hub' }, tag: { value: '1.0' } },
+        },
+      ];
+      await slotWrapper.vm.$nextTick();
+
+      const sourceBtns = slotWrapper.findAll('[data-testid="source-link-btn"]');
+      expect(sourceBtns).toHaveLength(1);
+      expect(sourceBtns[0].attributes('href')).toBe('https://github.com/getwud/wud');
+      expect(sourceBtns[0].attributes('target')).toBe('_blank');
+      expect(sourceBtns[0].attributes('rel')).toBe('noopener noreferrer');
+      expect(sourceBtns[0].attributes('aria-label')).toBe('View source code for WUD');
+
+      const menuSourceItems = slotWrapper.findAll('[data-title="Source code"]');
+      expect(menuSourceItems).toHaveLength(1);
+      expect(menuSourceItems[0].attributes('data-href')).toBe('https://github.com/getwud/wud');
+      expect(menuSourceItems[0].attributes('data-rel')).toBe('noopener noreferrer');
+      slotWrapper.unmount();
+    });
+
+    it('computes and renders drawer quick-links strip for Source, Release notes/Changelog, and Docs', async () => {
+      const slotWrapper = mountWithActionSlots();
+      slotWrapper.vm.openContainerDrawer({
+        id: 'c-links',
+        name: 'wud',
+        displayName: 'WUD',
+        watcher: 'local',
+        updateAvailable: true,
+        upstreamUrl: 'https://github.com/getwud/wud',
+        changelogUrl: 'https://github.com/getwud/wud/releases',
+        documentationUrl: 'https://getwud.github.io/wud/',
+        image: { registry: { name: 'ghcr' }, tag: { value: '9.10.0' } },
+        result: {
+          tag: '9.11.0',
+          changelogUrl: 'https://github.com/getwud/wud/releases/tag/9.11.0',
+        },
+      });
+      await slotWrapper.vm.$nextTick();
+
+      expect(slotWrapper.vm.hasSelectedContainerLinks).toBe(true);
+      expect(slotWrapper.vm.selectedContainerUpstreamUrl).toBe('https://github.com/getwud/wud');
+      expect(slotWrapper.vm.selectedContainerChangelogUrl).toBe(
+        'https://github.com/getwud/wud/releases/tag/9.11.0',
+      );
+      expect(slotWrapper.vm.selectedContainerDocUrl).toBe('https://getwud.github.io/wud/');
+
+      const strip = slotWrapper.find('[data-testid="drawer-quick-links"]');
+      expect(strip.exists()).toBe(true);
+
+      const sourceLink = strip.find('[data-testid="drawer-source-link"]');
+      expect(sourceLink.exists()).toBe(true);
+      expect(sourceLink.attributes('href')).toBe('https://github.com/getwud/wud');
+      expect(sourceLink.attributes('target')).toBe('_blank');
+      expect(sourceLink.attributes('rel')).toBe('noopener noreferrer');
+
+      const changelogLink = strip.find('[data-testid="drawer-changelog-link"]');
+      expect(changelogLink.exists()).toBe(true);
+      expect(changelogLink.text()).toContain('Release notes');
+      expect(changelogLink.attributes('href')).toBe(
+        'https://github.com/getwud/wud/releases/tag/9.11.0',
+      );
+      expect(changelogLink.attributes('rel')).toBe('noopener noreferrer');
+
+      const docsLink = strip.find('[data-testid="drawer-docs-link"]');
+      expect(docsLink.exists()).toBe(true);
+      expect(docsLink.text()).toContain('Docs');
+      expect(docsLink.attributes('href')).toBe('https://getwud.github.io/wud/');
+      expect(docsLink.attributes('rel')).toBe('noopener noreferrer');
+      slotWrapper.unmount();
+    });
+
+    it('renders Changelog label in drawer quick-links when updateAvailable is false', async () => {
+      const slotWrapper = mountWithActionSlots();
+      slotWrapper.vm.openContainerDrawer({
+        id: 'c-changelog',
+        name: 'app',
+        displayName: 'App',
+        watcher: 'local',
+        updateAvailable: false,
+        changelogUrl: 'https://github.com/org/app/releases',
+        image: { registry: { name: 'ghcr' }, tag: { value: '1.0.0' } },
+      });
+      await slotWrapper.vm.$nextTick();
+
+      const changelogLink = slotWrapper.find('[data-testid="drawer-changelog-link"]');
+      expect(changelogLink.exists()).toBe(true);
+      expect(changelogLink.text()).toContain('Changelog');
+      expect(changelogLink.attributes('href')).toBe('https://github.com/org/app/releases');
+      expect(slotWrapper.find('[data-testid="drawer-source-link"]').exists()).toBe(false);
+      expect(slotWrapper.find('[data-testid="drawer-docs-link"]').exists()).toBe(false);
+      slotWrapper.unmount();
+    });
+
+    it('omits drawer quick-links strip when selected container has no safe external links', async () => {
+      const slotWrapper = mountWithActionSlots();
+      slotWrapper.vm.openContainerDrawer({
+        id: 'c-no-links',
+        name: 'bare',
+        displayName: 'Bare',
+        watcher: 'local',
+        updateAvailable: false,
+        upstreamUrl: 'javascript:alert(1)',
+        image: { registry: { name: 'hub' }, tag: { value: '1.0.0' } },
+      });
+      await slotWrapper.vm.$nextTick();
+
+      expect(slotWrapper.vm.hasSelectedContainerLinks).toBe(false);
+      expect(slotWrapper.find('[data-testid="drawer-quick-links"]').exists()).toBe(false);
+      slotWrapper.unmount();
     });
   });
 });

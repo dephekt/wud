@@ -480,6 +480,97 @@ describe('Swarm Watcher - Service Discovery & Mapping', () => {
         expect(containers[0].image.architecture).toBe('arm64');
     });
 
+    test('should map the watch.delay.from label to delayFrom (case-insensitive)', async () => {
+        mockDocker.listServices.mockResolvedValue([
+            {
+                ID: 'service_1',
+                Spec: {
+                    Name: 'web',
+                    Labels: {
+                        'getwud.app/watch.delay': '7d',
+                        'getwud.app/watch.delay.from': 'Detected',
+                    },
+                    TaskTemplate: {
+                        ContainerSpec: { Image: 'nginx:1.27.0' },
+                    },
+                },
+            },
+        ]);
+
+        const containers = await watcher.getContainers();
+        expect(containers[0].delay).toBe('7d');
+        expect(containers[0].delayFrom).toBe('detected');
+    });
+
+    test('should ignore an unknown watch.delay.from value with a warning', async () => {
+        const warn = jest.spyOn(watcher.log, 'warn');
+        mockDocker.listServices.mockResolvedValue([
+            {
+                ID: 'service_1',
+                Spec: {
+                    Name: 'web',
+                    Labels: { 'wud.watch.delay.from': 'yesterday' },
+                    TaskTemplate: {
+                        ContainerSpec: { Image: 'nginx:1.27.0' },
+                    },
+                },
+            },
+        ]);
+
+        const containers = await watcher.getContainers();
+        expect(containers).toHaveLength(1);
+        expect(containers[0].delayFrom).toBeUndefined();
+        expect(warn).toHaveBeenCalledWith(
+            expect.stringContaining('"yesterday"'),
+        );
+    });
+
+    test('should update and clear delayFrom on a stored service when the label changes', async () => {
+        const service = (labels: Record<string, string>) => [
+            {
+                Spec: {
+                    Name: 'web',
+                    Labels: labels,
+                    TaskTemplate: {
+                        ContainerSpec: { Image: 'nginx:1.0.0' },
+                    },
+                },
+            },
+        ];
+        const existing: any = {
+            id: 'test_web',
+            name: 'web',
+            watcher: 'test',
+            image: {
+                id: 'nginx:1.0.0',
+                name: 'nginx',
+                tag: { value: '1.0.0', semver: true },
+                registry: { name: 'hub', url: 'registry-1.docker.io' },
+                digest: { watch: false },
+            },
+            result: { tag: '1.0.0' },
+            labels: {},
+            displayName: 'web',
+            displayIcon: 'mdi:docker',
+        };
+        (storeContainer.getContainer as jest.Mock).mockReturnValue(existing);
+
+        mockDocker.listServices.mockResolvedValue(
+            service({ 'wud.watch.delay.from': 'detected' }),
+        );
+        let containers = await watcher.getContainers();
+        expect(containers[0].delayFrom).toBe('detected');
+        expect(storeContainer.updateContainer).toHaveBeenCalledWith(
+            expect.objectContaining({ delayFrom: 'detected' }),
+        );
+
+        (storeContainer.updateContainer as jest.Mock).mockClear();
+        mockDocker.listServices.mockResolvedValue(service({}));
+        containers = await watcher.getContainers();
+        expect(containers[0].delayFrom).toBeUndefined();
+        expect(storeContainer.updateContainer).toHaveBeenCalled();
+    });
+
     test('should respect watch.digest=true for semver tags in getContainers', async () => {
         mockDocker.listServices.mockResolvedValue([
             {
@@ -877,6 +968,97 @@ describe('Swarm Watcher - Service Discovery & Mapping', () => {
         const containers = await watcher.getContainers();
         expect(containers).toHaveLength(1);
         expect(containers[0]).toBe(existing);
+    });
+
+    test('should resolve OCI upstream and documentation links on Swarm service and avoid spurious store updates on subsequent watch cycle (#1620)', async () => {
+        const serviceSpec = {
+            Spec: {
+                Name: 'api',
+                Labels: {
+                    'org.opencontainers.image.source':
+                        'https://github.com/getwud/wud.git',
+                    'org.opencontainers.image.documentation':
+                        'https://getwud.github.io/wud/',
+                },
+                TaskTemplate: {
+                    ContainerSpec: {
+                        Image: 'ghcr.io/getwud/wud:9.10.0',
+                        Labels: {},
+                    },
+                },
+            },
+        };
+        mockDocker.listServices.mockResolvedValue([serviceSpec]);
+        (storeContainer.getContainer as jest.Mock).mockReturnValue(undefined);
+
+        // Cycle 1: initial discovery
+        const firstRun = await watcher.getContainers();
+        expect(firstRun).toHaveLength(1);
+        expect(firstRun[0].upstreamUrl).toBe('https://github.com/getwud/wud');
+        expect(firstRun[0].documentationUrl).toBe(
+            'https://getwud.github.io/wud/',
+        );
+
+        // Cycle 2: cache-hit with identical labels -> must NOT trigger spurious updateContainer
+        (storeContainer.getContainer as jest.Mock).mockReturnValue(firstRun[0]);
+        (storeContainer.updateContainer as jest.Mock).mockClear();
+
+        const secondRun = await watcher.getContainers();
+        expect(secondRun).toHaveLength(1);
+        expect(secondRun[0].upstreamUrl).toBe('https://github.com/getwud/wud');
+        expect(secondRun[0].documentationUrl).toBe(
+            'https://getwud.github.io/wud/',
+        );
+        expect(storeContainer.updateContainer).not.toHaveBeenCalled();
+    });
+
+    test('should fall back to OCI labels on Swarm cache-hit when explicit wud.link.upstream is removed (#1620)', async () => {
+        const initialSpec = {
+            Spec: {
+                Name: 'api',
+                Labels: {
+                    'wud.link.upstream': 'https://custom.example.com/repo',
+                    'org.opencontainers.image.source':
+                        'https://github.com/getwud/wud.git',
+                },
+                TaskTemplate: {
+                    ContainerSpec: {
+                        Image: 'ghcr.io/getwud/wud:9.10.0',
+                        Labels: {},
+                    },
+                },
+            },
+        };
+        mockDocker.listServices.mockResolvedValue([initialSpec]);
+        (storeContainer.getContainer as jest.Mock).mockReturnValue(undefined);
+
+        const [stored] = await watcher.getContainers();
+        expect(stored.upstreamUrl).toBe('https://custom.example.com/repo');
+
+        // Remove explicit wud.link.upstream on next cycle
+        mockDocker.listServices.mockResolvedValue([
+            {
+                Spec: {
+                    Name: 'api',
+                    Labels: {
+                        'org.opencontainers.image.source':
+                            'https://github.com/getwud/wud.git',
+                    },
+                    TaskTemplate: {
+                        ContainerSpec: {
+                            Image: 'ghcr.io/getwud/wud:9.10.0',
+                            Labels: {},
+                        },
+                    },
+                },
+            },
+        ]);
+        (storeContainer.getContainer as jest.Mock).mockReturnValue(stored);
+        (storeContainer.updateContainer as jest.Mock).mockClear();
+
+        const [updated] = await watcher.getContainers();
+        expect(updated.upstreamUrl).toBe('https://github.com/getwud/wud');
+        expect(storeContainer.updateContainer).toHaveBeenCalledTimes(1);
     });
 });
 

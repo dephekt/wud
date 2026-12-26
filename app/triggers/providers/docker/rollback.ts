@@ -49,6 +49,7 @@ export interface SwapOutcome {
     status: 'succeeded' | 'failed';
     error?: RollbackError;
     containerId?: string;
+    cause?: unknown;
 }
 
 /**
@@ -116,6 +117,28 @@ export function buildArchiveName(containerName: string): string {
     return `${containerName}-wud-old-${Date.now()}`;
 }
 
+/**
+ * Check whether an error returned by `container.stop()` indicates that the
+ * container is already stopped (Docker Engine HTTP 304 Not Modified, or
+ * Podman / daemon messages reporting `'already stopped'` / `'not running'`).
+ */
+export function isContainerAlreadyStoppedError(err: unknown): boolean {
+    if (
+        typeof err === 'object' &&
+        err !== null &&
+        'statusCode' in err &&
+        (err as { statusCode?: unknown }).statusCode === 304
+    ) {
+        return true;
+    }
+    const message = (
+        err instanceof Error ? err.message : String(err ?? '')
+    ).toLowerCase();
+    return (
+        message.includes('already stopped') || message.includes('not running')
+    );
+}
+
 export interface ReplaceContainerOptions {
     /** The container currently running (the rollback source when archiving). */
     currentContainer: Dockerode.Container;
@@ -135,6 +158,8 @@ export interface ReplaceContainerOptions {
     keepArchive?: boolean;
     /** Gate the replacement health; defaults to true. */
     gateHealth?: boolean;
+    /** Emit rollback warning/reporting; defaults to true. */
+    emitRollback?: boolean;
     /** Create the replacement container (provider helper, incl. multi-network fallback). */
     createNewContainer: (
         options: Dockerode.ContainerCreateOptions,
@@ -150,6 +175,7 @@ interface RollbackStepOptions {
     archiveName: string;
     verdict: HealthVerdict | string;
     startTime: number;
+    cause?: unknown;
 }
 
 /**
@@ -166,6 +192,7 @@ async function rollbackToArchive({
     archiveName,
     verdict,
     startTime,
+    cause,
 }: RollbackStepOptions): Promise<SwapOutcome> {
     const { log, containerName } = opts;
     const durationMs = () => Date.now() - startTime;
@@ -195,17 +222,15 @@ async function rollbackToArchive({
             status: 'failed',
             error,
             archiveName,
+            ...(cause !== undefined ? { cause } : {}),
         };
     };
 
     // S1 - stop the broken replacement.
     try {
         await newContainer.stop();
-    } catch (e) {
-        const message = String(
-            e instanceof Error ? e.message : e,
-        ).toLowerCase();
-        if (message.includes('not running')) {
+    } catch (e: unknown) {
+        if (isContainerAlreadyStoppedError(e)) {
             log.warn('Replacement was already stopped before rollback');
         } else {
             return fail('S1', e);
@@ -235,9 +260,15 @@ async function rollbackToArchive({
         }
     }
 
-    log.warn(
-        `Rollback succeeded: ${containerName} restored (reason: ${verdict})`,
-    );
+    if (opts.emitRollback !== false) {
+        log.warn(
+            `Rollback succeeded: ${containerName} restored (reason: ${verdict})`,
+        );
+    } else {
+        log.warn(
+            `Restored previous container ${containerName} after replacement failure (reason: ${verdict})`,
+        );
+    }
     return {
         rolledBack: true,
         reason: verdict,
@@ -245,6 +276,7 @@ async function rollbackToArchive({
         status: 'succeeded',
         archiveName,
         containerId: opts.currentContainer.id,
+        ...(cause !== undefined ? { cause } : {}),
     };
 }
 
@@ -330,6 +362,7 @@ export async function replaceContainerWithHealthGate(
                 archiveName,
                 verdict: 'crashed',
                 startTime,
+                cause: e,
             });
         }
     }

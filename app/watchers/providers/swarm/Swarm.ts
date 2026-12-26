@@ -34,6 +34,7 @@ import {
     KEY_STACK,
     KEY_WATCH_DELAY,
     KEY_TAG_DELAY,
+    KEY_WATCH_DELAY_FROM,
     getLabelValue,
 } from './label';
 import * as storeContainer from '../../../store/container';
@@ -413,6 +414,9 @@ export class Swarm extends Watcher {
             const delay =
                 getLabelValue(mergedLabels, KEY_WATCH_DELAY) ||
                 getLabelValue(mergedLabels, KEY_TAG_DELAY);
+            const delayFrom = this.resolveDelayFrom(
+                getLabelValue(mergedLabels, KEY_WATCH_DELAY_FROM),
+            );
 
             const parsedTag = parseSemver(
                 transformTag(transformTags, tagName, serviceName),
@@ -516,20 +520,11 @@ export class Swarm extends Watcher {
                         containerInStore.linkTemplate = linkTemplate;
                         isUpdated = true;
                     }
-                    if (containerInStore.changelogUrl !== changelogUrl) {
-                        containerInStore.changelogUrl = changelogUrl;
-                        isUpdated = true;
-                    }
-                    if (containerInStore.upstreamUrl !== upstreamUrl) {
-                        containerInStore.upstreamUrl = upstreamUrl;
-                        isUpdated = true;
-                    }
-                    if (
-                        containerInStore.documentationUrl !== documentationUrl
-                    ) {
-                        containerInStore.documentationUrl = documentationUrl;
-                        isUpdated = true;
-                    }
+                    const prevChangelogUrl = containerInStore.changelogUrl;
+                    const prevUpstreamUrl = containerInStore.upstreamUrl;
+                    const prevDocumentationUrl =
+                        containerInStore.documentationUrl;
+                    const prevLink = containerInStore.link;
                     const resolvedDisplayName = displayName || serviceName;
                     if (containerInStore.displayName !== resolvedDisplayName) {
                         containerInStore.displayName = resolvedDisplayName;
@@ -549,6 +544,10 @@ export class Swarm extends Watcher {
                     }
                     if (containerInStore.delay !== delay) {
                         containerInStore.delay = delay;
+                        isUpdated = true;
+                    }
+                    if (containerInStore.delayFrom !== delayFrom) {
+                        containerInStore.delayFrom = delayFrom;
                         isUpdated = true;
                     }
                     const resolvedStack = stack || undefined;
@@ -589,7 +588,38 @@ export class Swarm extends Watcher {
                         isUpdated = true;
                     }
 
+                    containerInStore.changelogUrl = changelogUrl;
+                    containerInStore.upstreamUrl = upstreamUrl;
+                    containerInStore.documentationUrl = documentationUrl;
+                    if (
+                        !linkTemplate &&
+                        prevLink !== undefined &&
+                        (prevLink === prevDocumentationUrl ||
+                            prevLink === prevUpstreamUrl ||
+                            prevLink === prevChangelogUrl)
+                    ) {
+                        delete containerInStore.link;
+                    }
+
                     resolveContainerMetadata(containerInStore);
+
+                    if (
+                        !linkTemplate &&
+                        !containerInStore.link &&
+                        containerInStore.changelogUrl
+                    ) {
+                        containerInStore.link = containerInStore.changelogUrl;
+                    }
+
+                    if (
+                        containerInStore.changelogUrl !== prevChangelogUrl ||
+                        containerInStore.upstreamUrl !== prevUpstreamUrl ||
+                        containerInStore.documentationUrl !==
+                            prevDocumentationUrl ||
+                        containerInStore.link !== prevLink
+                    ) {
+                        isUpdated = true;
+                    }
 
                     if (isUpdated) {
                         storeContainer.updateContainer(containerInStore);
@@ -615,6 +645,7 @@ export class Swarm extends Watcher {
                 triggerInclude,
                 triggerExclude,
                 delay,
+                delayFrom,
                 image: {
                     id: fullImageSpec,
                     name: parsedImage.path,
@@ -908,12 +939,14 @@ export class Swarm extends Watcher {
         } else {
             containerReport.container =
                 storeContainer.updateContainer(containerWithResult);
+            // Evaluate the stored container: the store carries state the
+            // watcher does not compute, such as the first detection time.
             const isUpdateAvailable = Boolean(
-                containerWithResult.updateAvailable,
+                containerReport.container.updateAvailable,
             );
             const transitionedOutOfCooldown = hasTransitionedOutOfCooldown(
                 containerInDb,
-                containerWithResult,
+                containerReport.container,
             );
             const resultChanged = Boolean(
                 containerInDb.resultChanged &&

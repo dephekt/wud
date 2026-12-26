@@ -2,6 +2,7 @@
 import {
     RollbackConfig,
     buildArchiveName,
+    isContainerAlreadyStoppedError,
     parseRollbackBoolean,
     parseRollbackInteger,
     replaceContainerWithHealthGate,
@@ -117,6 +118,64 @@ describe('parseRollbackBoolean / parseRollbackInteger', () => {
 describe('buildArchiveName', () => {
     test('should keep the original name as a prefix', () => {
         expect(buildArchiveName('web')).toMatch(/^web-wud-old-\d+$/);
+    });
+});
+
+describe('isContainerAlreadyStoppedError', () => {
+    test('should return true for Docker Engine HTTP 304 already-stopped error', () => {
+        const err = Object.assign(
+            new Error('(HTTP code 304) container already stopped -  '),
+            {
+                statusCode: 304,
+                reason: 'container already stopped',
+            },
+        );
+        expect(isContainerAlreadyStoppedError(err)).toBe(true);
+    });
+
+    test('should return true for HTTP 304 errors even with generic or empty messages', () => {
+        expect(
+            isContainerAlreadyStoppedError(
+                Object.assign(new Error(''), { statusCode: 304 }),
+            ),
+        ).toBe(true);
+        expect(isContainerAlreadyStoppedError({ statusCode: 304 })).toBe(true);
+    });
+
+    test('should return true for case-insensitive already-stopped and not-running messages', () => {
+        expect(
+            isContainerAlreadyStoppedError(
+                new Error('Container ALREADY STOPPED'),
+            ),
+        ).toBe(true);
+        expect(
+            isContainerAlreadyStoppedError(
+                new Error('Container is NOT RUNNING'),
+            ),
+        ).toBe(true);
+        expect(
+            isContainerAlreadyStoppedError('container already stopped'),
+        ).toBe(true);
+        expect(isContainerAlreadyStoppedError('Container is not running')).toBe(
+            true,
+        );
+    });
+
+    test('should return false for genuine stop failures and non-matching values', () => {
+        expect(
+            isContainerAlreadyStoppedError(
+                Object.assign(new Error('(HTTP code 500) server error'), {
+                    statusCode: 500,
+                }),
+            ),
+        ).toBe(false);
+        expect(
+            isContainerAlreadyStoppedError(new Error('engine unreachable')),
+        ).toBe(false);
+        expect(isContainerAlreadyStoppedError({})).toBe(false);
+        expect(isContainerAlreadyStoppedError(null)).toBe(false);
+        expect(isContainerAlreadyStoppedError(undefined)).toBe(false);
+        expect(isContainerAlreadyStoppedError(42)).toBe(false);
     });
 });
 
@@ -414,6 +473,95 @@ describe('replaceContainerWithHealthGate', () => {
         });
     });
 
+    test('should tolerate a Docker Engine HTTP 304 already-stopped error during S1', async () => {
+        const mocks = buildMocks({
+            newInspect: () =>
+                Promise.resolve({
+                    State: { Running: false },
+                }),
+        });
+        const docker304Error = Object.assign(
+            new Error('(HTTP code 304) container already stopped -  '),
+            {
+                statusCode: 304,
+                reason: 'container already stopped',
+            },
+        );
+        mocks.newContainer.stop = jest.fn(() => Promise.reject(docker304Error));
+        const outcome = await replaceContainerWithHealthGate(baseOpts(mocks));
+        expect(outcome.rolledBack).toBe(true);
+        expect(outcome.reason).toEqual('crashed');
+        expect(outcome.status).toEqual('succeeded');
+        expect(mocks.newContainer.remove).toHaveBeenCalledWith({ force: true });
+        expect(mocks.currentContainer.rename).toHaveBeenLastCalledWith({
+            name: 'web',
+        });
+        expect(mocks.currentContainer.start).toHaveBeenCalled();
+    });
+
+    test('should tolerate an HTTP 304 error with a generic message during S1', async () => {
+        const mocks = buildMocks({
+            newInspect: () =>
+                Promise.resolve({
+                    State: { Running: true, Health: { Status: 'unhealthy' } },
+                }),
+        });
+        mocks.newContainer.stop = jest.fn(() =>
+            Promise.reject(
+                Object.assign(new Error('Not Modified'), { statusCode: 304 }),
+            ),
+        );
+        const outcome = await replaceContainerWithHealthGate(baseOpts(mocks));
+        expect(outcome.rolledBack).toBe(true);
+        expect(outcome.status).toEqual('succeeded');
+        expect(mocks.newContainer.remove).toHaveBeenCalledWith({ force: true });
+        expect(mocks.currentContainer.rename).toHaveBeenLastCalledWith({
+            name: 'web',
+        });
+        expect(mocks.currentContainer.start).toHaveBeenCalled();
+    });
+
+    test('should tolerate a case-insensitive already-stopped message during S1', async () => {
+        const mocks = buildMocks({
+            newInspect: () =>
+                Promise.resolve({
+                    State: { Running: true, Health: { Status: 'unhealthy' } },
+                }),
+        });
+        mocks.newContainer.stop = jest.fn(() =>
+            Promise.reject(new Error('Container ALREADY STOPPED')),
+        );
+        const outcome = await replaceContainerWithHealthGate(baseOpts(mocks));
+        expect(outcome.rolledBack).toBe(true);
+        expect(outcome.status).toEqual('succeeded');
+        expect(mocks.newContainer.remove).toHaveBeenCalledWith({ force: true });
+        expect(mocks.currentContainer.rename).toHaveBeenLastCalledWith({
+            name: 'web',
+        });
+    });
+
+    test('S1 failure (HTTP 500) should abort and keep archive + new container', async () => {
+        const mocks = buildMocks({
+            newInspect: () =>
+                Promise.resolve({
+                    State: { Running: true, Health: { Status: 'unhealthy' } },
+                }),
+        });
+        mocks.newContainer.stop = jest.fn(() =>
+            Promise.reject(
+                Object.assign(new Error('(HTTP code 500) server error'), {
+                    statusCode: 500,
+                }),
+            ),
+        );
+        const outcome = await replaceContainerWithHealthGate(baseOpts(mocks));
+        expect(outcome.status).toEqual('failed');
+        expect(outcome.error.step).toEqual('S1');
+        expect(outcome.archiveName).toEqual('web-wud-old-123');
+        expect(mocks.newContainer.remove).not.toHaveBeenCalled();
+        expect(mocks.currentContainer.rename).toHaveBeenCalledTimes(1);
+    });
+
     test('should warn but still succeed when the archive cannot be removed', async () => {
         const mocks = buildMocks({
             newInspect: () =>
@@ -438,5 +586,50 @@ describe('replaceContainerWithHealthGate', () => {
             replaceContainerWithHealthGate(baseOpts(mocks)),
         ).rejects.toThrow(/cannot create/);
         expect(mocks.currentContainer.rename).toHaveBeenCalledTimes(2);
+    });
+
+    test('should propagate exact start() error in SwapOutcome.cause when newContainer.start() fails', async () => {
+        const mocks = buildMocks();
+        const startErr = new Error('no such container: deadbeef');
+        mocks.newContainer.start = jest.fn(() => Promise.reject(startErr));
+
+        const outcome = await replaceContainerWithHealthGate(baseOpts(mocks));
+        expect(outcome.rolledBack).toBe(true);
+        expect(outcome.reason).toEqual('crashed');
+        expect(outcome.status).toEqual('succeeded');
+        expect(outcome.cause).toBe(startErr);
+    });
+
+    test('should preserve SwapOutcome.cause when newContainer.start() fails and rollback fails at S4', async () => {
+        const mocks = buildMocks({ currentStartFails: true });
+        const startErr = new Error('no such container: deadbeef');
+        mocks.newContainer.start = jest.fn(() => Promise.reject(startErr));
+
+        const outcome = await replaceContainerWithHealthGate(baseOpts(mocks));
+        expect(outcome.rolledBack).toBe(true);
+        expect(outcome.status).toEqual('failed');
+        expect(outcome.error?.step).toEqual('S4');
+        expect(outcome.cause).toBe(startErr);
+    });
+
+    test('should log non-rollback restoration message when emitRollback is false', async () => {
+        const mocks = buildMocks({ newStartFails: true });
+        const spyLog = {
+            debug: jest.fn(),
+            info: jest.fn(),
+            warn: jest.fn(),
+            error: jest.fn(),
+        };
+
+        const outcome = await replaceContainerWithHealthGate(
+            baseOpts(mocks, { emitRollback: false, log: spyLog }),
+        );
+        expect(outcome.rolledBack).toBe(true);
+        expect(outcome.status).toEqual('succeeded');
+        expect(spyLog.warn).toHaveBeenCalledWith(
+            expect.stringContaining(
+                'Restored previous container web after replacement failure',
+            ),
+        );
     });
 });

@@ -1,5 +1,5 @@
 <template>
-  <v-container fluid class="pa-4">
+  <v-container fluid :class="compact ? 'pa-2' : 'pa-4'">
     <v-card class="border" elevation="0" rounded="lg">
       <container-filter
         :registries="registries"
@@ -17,7 +17,9 @@
         :groupLabels="allContainerLabels"
         :total-count="containers.length"
         :filtered-count="containersFiltered.length"
+        :update-count="updateCount"
         :can-write="canWrite"
+        :compact="compact"
         @registry-changed="onRegistryChanged"
         @watcher-changed="onWatcherChanged"
         @stack-changed="onStackChanged"
@@ -85,12 +87,15 @@
         :show-select="canWrite"
         :item-selectable="isSelectable"
         :headers="headers"
+        :row-props="compact ? { role: 'row' } : undefined"
         :items="containersFiltered"
         item-value="id"
         :group-by="groupBy"
         page-by="auto"
         hover
+        :mobile="false"
         class="bg-surface"
+        :class="{ 'compact-containers': compact, 'compact-selectable': compact && canWrite }"
         @click:row="onRowClick"
       >
         <template #group-header="{ item, columns, toggleGroup, isGroupOpen }">
@@ -172,7 +177,22 @@
             </template>
 
             <template #[`item.displayName`]="{ item }">
-              <div class="d-flex align-center font-weight-medium">
+              <container-compact-summary
+                v-if="compact"
+                :name="(item.raw || item).displayName || (item.raw || item).name"
+                :icon="(item.raw || item).displayIcon"
+                :installed="getCurrentVersion(item.raw || item)"
+                :available="(item.raw || item).updateAvailable ? getFormattedNewVersion(item.raw || item) : undefined"
+                :update-color="getNewVersionClass(item.raw || item)"
+                :status="getCompactStatus(item.raw || item)"
+                :watcher="(item.raw || item).watcher"
+                :registry="(item.raw || item).image?.registry?.name"
+                :stack="(item.raw || item).stack"
+                :upstream="(item.raw || item).image?.upstream"
+                :release-notes="getSafeExternalUrl(((item.raw || item).updateAvailable && (item.raw || item).result?.changelogUrl) || (item.raw || item).changelogUrl)"
+                @open="openContainerDrawer(item.raw || item)"
+              />
+              <div v-else class="d-flex align-center font-weight-medium">
                 <IconRenderer 
                   :icon="(item.raw ? item.raw.displayIcon : item.displayIcon) || 'mdi:docker'"
                   :size="20"
@@ -273,7 +293,7 @@
                       </template>
                       <span class="text-caption">{{ candidate.kind }} update &ndash; copy to clipboard</span>
                     </v-tooltip>
-                    <v-tooltip bottom v-if="(item.raw ? item.raw.result?.changelogUrl : item.result?.changelogUrl) || (item.raw ? item.raw.changelogUrl : item.changelogUrl)">
+                    <v-tooltip bottom v-if="getSafeExternalUrl((item.raw ? item.raw.result?.changelogUrl : item.result?.changelogUrl) || (item.raw ? item.raw.changelogUrl : item.changelogUrl))">
                       <template v-slot:activator="{ props }">
                         <v-btn
                           icon="mdi-history"
@@ -281,8 +301,9 @@
                           color="secondary"
                           size="small"
                           class="ml-1"
-                          :href="(item.raw ? item.raw.result?.changelogUrl : item.result?.changelogUrl) || (item.raw ? item.raw.changelogUrl : item.changelogUrl)"
+                          :href="getSafeExternalUrl((item.raw ? item.raw.result?.changelogUrl : item.result?.changelogUrl) || (item.raw ? item.raw.changelogUrl : item.changelogUrl))"
                           target="_blank"
+                          rel="noopener noreferrer"
                           v-bind="props"
                           @click.stop
                           :aria-label="`View release notes for ${getNewVersion(item.raw || item)}`"
@@ -349,78 +370,105 @@
             </template>
 
             <template #[`item.actions`]="{ item }">
-              <v-menu location="bottom end">
-                <template v-slot:activator="{ props }">
-                  <v-btn
-                    icon="mdi-dots-vertical"
-                    variant="text"
-                    size="small"
-                    v-bind="props"
-                    @click.stop
-                    aria-label="Actions"
-                  />
-                </template>
-                <v-list density="compact">
-                  <v-list-item
-                    v-if="((item.raw ? item.raw.updateAvailable : item.updateAvailable) || (item.raw ? item.raw.isCoolingDown : item.isCoolingDown)) && canWrite"
-                    :prepend-icon="(item.raw || item).image?.upstream ? 'mdi-source-branch' : 'mdi-package-down'"
-                    :title="(item.raw || item).image?.upstream ? ((item.raw || item).isCoolingDown ? 'Override cooldown & rebuild' : 'Rebuild container') : ((item.raw || item).isCoolingDown ? 'Override cooldown & update' : 'Update container')"
-                    class="text-primary"
-                    @click.stop="openUpdateDialog(item.raw || item)"
-                  />
-                  <v-list-item
-                    v-if="(item.raw ? item.raw.updateAvailable : item.updateAvailable) && canWrite"
-                    prepend-icon="mdi-bell-sleep"
-                    title="Snooze update"
-                    @click.stop="openSnoozeDialog(item.raw || item)"
-                  />
-                  <v-list-item
-                    v-if="((item.raw ? item.raw.isSnoozed : item.isSnoozed) || (item.raw ? item.raw.snoozedVersion : item.snoozedVersion)) && canWrite"
-                    prepend-icon="mdi-bell-ring"
-                    title="Unsnooze update"
-                    @click.stop="executeUnsnooze(item.raw || item)"
-                  />
-                  <v-list-item
-                    v-if="(item.raw ? item.raw.documentationUrl : item.documentationUrl) || (item.raw ? item.raw.link : item.link)"
-                    prepend-icon="mdi-book-open-page-variant"
-                    title="Documentation"
-                    :href="(item.raw ? item.raw.documentationUrl : item.documentationUrl) || (item.raw ? item.raw.link : item.link)"
-                    target="_blank"
-                    @click.stop
-                  />
-                  <v-list-item
-                    v-if="(item.raw ? item.raw.updateAvailable : item.updateAvailable) && ((item.raw ? item.raw.result?.changelogUrl : item.result?.changelogUrl) || (item.raw ? item.raw.changelogUrl : item.changelogUrl))"
-                    prepend-icon="mdi-history"
-                    :title="'Release notes (' + getNewVersion(item.raw || item) + ')'"
-                    :href="(item.raw ? item.raw.result?.changelogUrl : item.result?.changelogUrl) || (item.raw ? item.raw.changelogUrl : item.changelogUrl)"
-                    target="_blank"
-                    @click.stop
-                  />
-                  <v-list-item
-                    v-else-if="item.raw ? item.raw.changelogUrl : item.changelogUrl"
-                    prepend-icon="mdi-history"
-                    title="Changelog"
-                    :href="item.raw ? item.raw.changelogUrl : item.changelogUrl"
-                    target="_blank"
-                    @click.stop
-                  />
-                  <v-list-item
-                    v-if="item.raw ? item.raw.upstreamUrl : item.upstreamUrl"
-                    prepend-icon="mdi-code-tags"
-                    title="Source code"
-                    :href="item.raw ? item.raw.upstreamUrl : item.upstreamUrl"
-                    target="_blank"
-                    @click.stop
-                  />
-                  <v-list-item
-                    v-if="deleteEnabled && canWrite"
-                    prepend-icon="mdi-delete"
-                    title="Delete container"
-                    class="text-error"
-                    @click.stop="confirmDelete(item.raw || item)"
-                  />
-                </v-list>
-              </v-menu>
+              <div :class="compact ? 'compact-action-group' : 'd-inline-flex align-center justify-end flex-nowrap'">
+                <v-tooltip
+                  v-if="!compact && getSafeExternalUrl((item.raw || item).upstreamUrl)"
+                  location="bottom"
+                >
+                  <template v-slot:activator="{ props }">
+                    <v-btn
+                      icon="mdi-code-tags"
+                      variant="text"
+                      size="small"
+                      class="source-link-btn"
+                      :href="getSafeExternalUrl((item.raw || item).upstreamUrl)"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      data-testid="source-link-btn"
+                      :aria-label="`View source code for ${(item.raw || item).displayName || (item.raw || item).name}`"
+                      v-bind="props"
+                      @click.stop
+                    />
+                  </template>
+                  <span>{{ getUpstreamTooltip((item.raw || item).upstreamUrl) }}</span>
+                </v-tooltip>
+                <v-menu location="bottom end">
+                  <template v-slot:activator="{ props }">
+                    <v-btn
+                      icon="mdi-dots-vertical"
+                      variant="text"
+                      size="small"
+                      v-bind="props"
+                      @click.stop
+                      :aria-label="compact ? `Actions for ${(item.raw || item).displayName || (item.raw || item).name}` : 'Actions'"
+                    />
+                  </template>
+                  <v-list density="compact">
+                    <v-list-item
+                      v-if="((item.raw ? item.raw.updateAvailable : item.updateAvailable) || (item.raw ? item.raw.isCoolingDown : item.isCoolingDown)) && canWrite"
+                      :prepend-icon="(item.raw || item).image?.upstream ? 'mdi-source-branch' : 'mdi-package-down'"
+                      :title="(item.raw || item).image?.upstream ? ((item.raw || item).isCoolingDown ? 'Override cooldown & rebuild' : 'Rebuild container') : ((item.raw || item).isCoolingDown ? 'Override cooldown & update' : 'Update container')"
+                      class="text-primary"
+                      @click.stop="openUpdateDialog(item.raw || item)"
+                    />
+                    <v-list-item
+                      v-if="(item.raw ? item.raw.updateAvailable : item.updateAvailable) && canWrite"
+                      prepend-icon="mdi-bell-sleep"
+                      title="Snooze update"
+                      @click.stop="openSnoozeDialog(item.raw || item)"
+                    />
+                    <v-list-item
+                      v-if="((item.raw ? item.raw.isSnoozed : item.isSnoozed) || (item.raw ? item.raw.snoozedVersion : item.snoozedVersion)) && canWrite"
+                      prepend-icon="mdi-bell-ring"
+                      title="Unsnooze update"
+                      @click.stop="executeUnsnooze(item.raw || item)"
+                    />
+                    <v-list-item
+                      v-if="getSafeExternalUrl((item.raw ? item.raw.documentationUrl : item.documentationUrl) || (item.raw ? item.raw.link : item.link))"
+                      prepend-icon="mdi-book-open-page-variant"
+                      title="Documentation"
+                      :href="getSafeExternalUrl((item.raw ? item.raw.documentationUrl : item.documentationUrl) || (item.raw ? item.raw.link : item.link))"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      @click.stop
+                    />
+                    <v-list-item
+                      v-if="(item.raw ? item.raw.updateAvailable : item.updateAvailable) && getSafeExternalUrl((item.raw ? item.raw.result?.changelogUrl : item.result?.changelogUrl) || (item.raw ? item.raw.changelogUrl : item.changelogUrl))"
+                      prepend-icon="mdi-history"
+                      :title="'Release notes (' + getNewVersion(item.raw || item) + ')'"
+                      :href="getSafeExternalUrl((item.raw ? item.raw.result?.changelogUrl : item.result?.changelogUrl) || (item.raw ? item.raw.changelogUrl : item.changelogUrl))"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      @click.stop
+                    />
+                    <v-list-item
+                      v-else-if="getSafeExternalUrl(item.raw ? item.raw.changelogUrl : item.changelogUrl)"
+                      prepend-icon="mdi-history"
+                      title="Changelog"
+                      :href="getSafeExternalUrl(item.raw ? item.raw.changelogUrl : item.changelogUrl)"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      @click.stop
+                    />
+                    <v-list-item
+                      v-if="getSafeExternalUrl((item.raw || item).upstreamUrl)"
+                      prepend-icon="mdi-code-tags"
+                      title="Source code"
+                      :href="getSafeExternalUrl((item.raw || item).upstreamUrl)"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      @click.stop
+                    />
+                    <v-list-item
+                      v-if="deleteEnabled && canWrite"
+                      prepend-icon="mdi-delete"
+                      title="Delete container"
+                      class="text-error"
+                      @click.stop="confirmDelete(item.raw || item)"
+                    />
+                  </v-list>
+                </v-menu>
+              </div>
             </template>
 
             <template v-slot:no-data>
@@ -438,128 +486,191 @@
       v-model="drawerOpen"
       location="right"
       temporary
-      :width="640"
+      :width="detailDrawerWidth"
+      :class="{ 'compact-detail-drawer': compact }"
       class="border-s"
       elevation="16"
     >
       <template v-if="selectedContainer">
-        <!-- Drawer Header -->
-        <v-toolbar flat color="surface" class="border-b px-2">
-          <div class="d-flex align-center overflow-hidden mr-2" style="flex: 1">
-            <IconRenderer
-              :icon="selectedContainer.displayIcon || 'mdi:docker'"
-              :size="26"
-              class="mr-3 flex-shrink-0"
-            />
-            <div class="text-truncate">
-              <div class="text-subtitle-1 font-weight-bold text-truncate">
-                {{ selectedContainer.displayName || selectedContainer.name }}
-              </div>
-              <div class="text-caption text-grey text-truncate">
-                {{ selectedContainer.image?.registry?.name }} &bull; {{ selectedContainer.watcher }}
-                <template v-if="selectedContainer.stack">
-                  &bull; <v-icon size="x-small" class="mr-0.5">mdi-layers-outline</v-icon>{{ selectedContainer.stack }}
-                </template>
+        <div class="detail-shell d-flex flex-column h-100">
+          <!-- Drawer Header -->
+          <v-toolbar flat color="surface" class="detail-toolbar border-b px-2 flex-shrink-0">
+            <div class="detail-actions">
+              <v-btn
+                v-if="(selectedContainer.updateAvailable || selectedContainer.isCoolingDown) && canWrite"
+                :icon="selectedContainer.image?.upstream ? 'mdi-source-branch' : 'mdi-package-down'"
+                :color="selectedContainer.isCoolingDown ? 'warning' : 'primary'"
+                variant="text"
+                size="small"
+                @click="openUpdateDialog(selectedContainer)"
+                :title="selectedContainer.isCoolingDown ? (selectedContainer.image?.upstream ? 'Override cooldown and rebuild' : 'Override cooldown and update') : selectedContainer.image?.upstream ? 'Rebuild from the new upstream version' : 'Update container'"
+              ></v-btn>
+              <v-btn
+                v-if="selectedContainer.updateAvailable && canWrite"
+                icon="mdi-bell-sleep"
+                color="warning"
+                variant="text"
+                size="small"
+                @click="openSnoozeDialog(selectedContainer)"
+                title="Snooze update"
+              ></v-btn>
+              <v-btn
+                v-if="(selectedContainer.isSnoozed || selectedContainer.snoozedVersion) && canWrite"
+                icon="mdi-bell-ring"
+                color="primary"
+                variant="text"
+                size="small"
+                @click="executeUnsnooze(selectedContainer)"
+                title="Unsnooze update"
+              ></v-btn>
+              <v-btn
+                v-if="deleteEnabled && canWrite"
+                icon="mdi-delete"
+                color="error"
+                variant="text"
+                size="small"
+                @click="confirmDelete(selectedContainer)"
+                title="Delete container"
+              ></v-btn>
+              <v-btn icon="mdi-close" variant="text" size="small" @click="drawerOpen = false" title="Close details"></v-btn>
+            </div>
+            <div class="detail-heading">
+              <IconRenderer
+                :icon="selectedContainer.displayIcon || 'mdi:docker'"
+                :size="26"
+                class="detail-icon flex-shrink-0"
+                :class="{ 'mr-3': !compact }"
+              />
+              <div class="detail-wording" :class="{ 'text-truncate': !compact }">
+                <div class="text-subtitle-1 font-weight-bold" :class="{ 'text-truncate': !compact }">
+                  {{ selectedContainer.displayName || selectedContainer.name }}
+                </div>
+                <div class="text-caption text-grey" :class="{ 'text-truncate': !compact }">
+                  {{ selectedContainer.image?.registry?.name }} &bull; {{ selectedContainer.watcher }}
+                  <template v-if="selectedContainer.stack">
+                    &bull; <v-icon size="x-small" class="mr-0.5">mdi-layers-outline</v-icon>{{ selectedContainer.stack }}
+                  </template>
+                </div>
               </div>
             </div>
+          </v-toolbar>
+
+          <!-- Contextual Quick-Links Strip -->
+          <div
+            v-if="hasSelectedContainerLinks"
+            class="px-4 py-2 bg-surface border-b d-flex align-center flex-wrap ga-2 flex-shrink-0"
+            data-testid="drawer-quick-links"
+          >
+            <v-tooltip v-if="selectedContainerUpstreamUrl" location="bottom">
+              <template v-slot:activator="{ props }">
+                <v-btn
+                  variant="tonal"
+                  color="primary"
+                  size="small"
+                  density="comfortable"
+                  prepend-icon="mdi-code-tags"
+                  append-icon="mdi-open-in-new"
+                  class="text-none font-weight-medium"
+                  data-testid="drawer-source-link"
+                  :href="selectedContainerUpstreamUrl"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  v-bind="props"
+                >
+                  Source
+                </v-btn>
+              </template>
+              <span>{{ getUpstreamTooltip(selectedContainerUpstreamUrl) }}</span>
+            </v-tooltip>
+            <v-btn
+              v-if="selectedContainerChangelogUrl"
+              variant="tonal"
+              color="secondary"
+              size="small"
+              density="comfortable"
+              prepend-icon="mdi-history"
+              append-icon="mdi-open-in-new"
+              class="text-none font-weight-medium"
+              data-testid="drawer-changelog-link"
+              :href="selectedContainerChangelogUrl"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              {{ selectedContainer.updateAvailable ? 'Release notes' : 'Changelog' }}
+            </v-btn>
+            <v-btn
+              v-if="selectedContainerDocUrl"
+              variant="tonal"
+              color="secondary"
+              size="small"
+              density="comfortable"
+              prepend-icon="mdi-book-open-page-variant"
+              append-icon="mdi-open-in-new"
+              class="text-none font-weight-medium"
+              data-testid="drawer-docs-link"
+              :href="selectedContainerDocUrl"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              Docs
+            </v-btn>
           </div>
-          <v-btn
-            v-if="(selectedContainer.updateAvailable || selectedContainer.isCoolingDown) && canWrite"
-            :icon="selectedContainer.image?.upstream ? 'mdi-source-branch' : 'mdi-package-down'"
-            :color="selectedContainer.isCoolingDown ? 'warning' : 'primary'"
-            variant="text"
-            size="small"
-            class="mr-1"
-            @click="openUpdateDialog(selectedContainer)"
-            :title="selectedContainer.isCoolingDown ? (selectedContainer.image?.upstream ? 'Override cooldown and rebuild' : 'Override cooldown and update') : selectedContainer.image?.upstream ? 'Rebuild from the new upstream version' : 'Update container'"
-          ></v-btn>
-          <v-btn
-            v-if="selectedContainer.updateAvailable && canWrite"
-            icon="mdi-bell-sleep"
-            color="warning"
-            variant="text"
-            size="small"
-            class="mr-1"
-            @click="openSnoozeDialog(selectedContainer)"
-            title="Snooze update"
-          ></v-btn>
-          <v-btn
-            v-if="(selectedContainer.isSnoozed || selectedContainer.snoozedVersion) && canWrite"
-            icon="mdi-bell-ring"
-            color="primary"
-            variant="text"
-            size="small"
-            class="mr-1"
-            @click="executeUnsnooze(selectedContainer)"
-            title="Unsnooze update"
-          ></v-btn>
-          <v-btn
-            v-if="deleteEnabled && canWrite"
-            icon="mdi-delete"
-            color="error"
-            variant="text"
-            size="small"
-            class="mr-1"
-            @click="confirmDelete(selectedContainer)"
-            title="Delete container"
-          ></v-btn>
-          <v-btn icon="mdi-close" variant="text" size="small" @click="drawerOpen = false" title="Close details"></v-btn>
-        </v-toolbar>
 
-        <!-- Drawer Content Tabs -->
-        <v-tabs v-model="drawerTab" color="primary" align-tabs="start" density="compact" class="border-b px-2 bg-surface">
-          <v-tab value="update" v-if="selectedContainer.result">
-            <v-icon start size="small">mdi-package-down</v-icon> Update
-          </v-tab>
-          <v-tab value="triggers">
-            <v-icon start size="small">mdi-bell-ring</v-icon> Triggers
-          </v-tab>
-          <v-tab value="image">
-            <v-icon start size="small">mdi-package-variant-closed</v-icon> Image
-          </v-tab>
-          <v-tab value="container">
-            <IconRenderer :icon="selectedContainer.displayIcon || 'mdi:docker'" :size="16" :margin-right="4" /> Container
-          </v-tab>
-          <v-tab value="error" v-if="selectedContainer.error">
-            <v-icon start size="small" color="error">mdi-alert</v-icon> Error
-          </v-tab>
-        </v-tabs>
+          <!-- Drawer Content Tabs -->
+          <v-tabs v-model="drawerTab" color="primary" align-tabs="start" density="compact" class="detail-tabs border-b px-2 bg-surface flex-shrink-0">
+            <v-tab value="update" v-if="selectedContainer.result">
+              <v-icon start size="small">mdi-package-down</v-icon> Update
+            </v-tab>
+            <v-tab value="triggers">
+              <v-icon start size="small">mdi-bell-ring</v-icon> Triggers
+            </v-tab>
+            <v-tab value="image">
+              <v-icon start size="small">mdi-package-variant-closed</v-icon> Image
+            </v-tab>
+            <v-tab value="container">
+              <IconRenderer :icon="selectedContainer.displayIcon || 'mdi:docker'" :size="16" :margin-right="4" /> Container
+            </v-tab>
+            <v-tab value="error" v-if="selectedContainer.error">
+              <v-icon start size="small" color="error">mdi-alert</v-icon> Error
+            </v-tab>
+          </v-tabs>
 
-        <!-- Drawer Tab Windows -->
-        <div class="pa-4 flex-grow-1 overflow-y-auto" style="max-height: calc(100vh - 104px);">
-          <v-window v-model="drawerTab">
-            <v-window-item value="update" v-if="selectedContainer.result">
-              <container-update
-                :result="selectedContainer.result"
-                :semver="selectedContainer.image?.tag?.semver"
-                :update-kind="selectedContainer.updateKind"
-                :update-available="selectedContainer.updateAvailable"
-                :is-cooling-down="selectedContainer.isCoolingDown"
-                :cooling-down-until="selectedContainer.coolingDownUntil"
-                :is-snoozed="selectedContainer.isSnoozed"
-                :snoozed-version="selectedContainer.snoozedVersion"
-                :snoozed-until="selectedContainer.snoozedUntil"
-                :upstream="selectedContainer.image?.upstream"
-                :can-write="canWrite"
-                @override-cooldown="openUpdateDialog(selectedContainer)"
-              />
-            </v-window-item>
-            <v-window-item value="triggers">
-              <container-triggers
-                :key="selectedContainer.id"
-                :container="selectedContainer"
-              />
-            </v-window-item>
-            <v-window-item value="image">
-              <container-image :image="selectedContainer.image" />
-            </v-window-item>
-            <v-window-item value="container">
-              <container-detail :container="selectedContainer" />
-            </v-window-item>
-            <v-window-item value="error" v-if="selectedContainer.error">
-              <container-error :error="selectedContainer.error" />
-            </v-window-item>
-          </v-window>
+          <!-- Drawer Tab Windows -->
+          <div class="detail-body pa-4 flex-grow-1 overflow-y-auto">
+            <v-window v-model="drawerTab">
+              <v-window-item value="update" v-if="selectedContainer.result">
+                <container-update
+                  :result="selectedContainer.result"
+                  :semver="selectedContainer.image?.tag?.semver"
+                  :update-kind="selectedContainer.updateKind"
+                  :update-available="selectedContainer.updateAvailable"
+                  :is-cooling-down="selectedContainer.isCoolingDown"
+                  :cooling-down-until="selectedContainer.coolingDownUntil"
+                  :is-snoozed="selectedContainer.isSnoozed"
+                  :snoozed-version="selectedContainer.snoozedVersion"
+                  :snoozed-until="selectedContainer.snoozedUntil"
+                  :upstream="selectedContainer.image?.upstream"
+                  :can-write="canWrite"
+                  @override-cooldown="openUpdateDialog(selectedContainer)"
+                />
+              </v-window-item>
+              <v-window-item value="triggers">
+                <container-triggers
+                  :key="selectedContainer.id"
+                  :container="selectedContainer"
+                />
+              </v-window-item>
+              <v-window-item value="image">
+                <container-image :image="selectedContainer.image" />
+              </v-window-item>
+              <v-window-item value="container">
+                <container-detail :container="selectedContainer" />
+              </v-window-item>
+              <v-window-item value="error" v-if="selectedContainer.error">
+                <container-error :error="selectedContainer.error" />
+              </v-window-item>
+            </v-window>
+          </div>
         </div>
       </template>
     </v-navigation-drawer>
@@ -628,6 +739,7 @@
 </template>
 
 <script lang="ts">
+import ContainerCompactSummary from "@/components/ContainerCompactSummary.vue";
 import ContainerFilter from "@/components/ContainerFilter.vue";
 import ContainerDetail from "@/components/ContainerDetail.vue";
 import ContainerError from "@/components/ContainerError.vue";
@@ -647,6 +759,7 @@ import { getRegistryProviderIcon } from "@/services/registry";
 import { getUser } from "@/services/auth";
 import { eventService } from "@/services/event";
 import { copyToClipboard } from "@/services/clipboard";
+import { getSafeExternalUrl } from "@/services/url";
 import {
   formatCurrentVersion,
   formatNewVersion,
@@ -658,9 +771,12 @@ import {
   VersionFilters,
 } from "@/services/version";
 import { defineComponent } from "vue";
+import { useLayout } from "vuetify";
+import { useItemsPerPage } from "@/composables/useItemsPerPage";
 
 export default defineComponent({
   components: {
+    ContainerCompactSummary,
     ContainerFilter,
     ContainerDetail,
     ContainerError,
@@ -672,20 +788,13 @@ export default defineComponent({
     IconRenderer,
   },
 
-  data() {
-    let itemsPerPage = 10;
-    try {
-      const saved = localStorage.getItem("itemsPerPage") || localStorage.itemsPerPage;
-      if (saved) {
-        const parsed = parseInt(saved, 10);
-        if (!isNaN(parsed)) {
-          itemsPerPage = parsed;
-        }
-      }
-    } catch {
-      // ignore
-    }
+  setup() {
+    const { mainRect } = useLayout();
+    const { itemsPerPage } = useItemsPerPage();
+    return { mainRect, itemsPerPage };
+  },
 
+  data() {
     return {
       containers: [] as any[],
       registrySelected: "",
@@ -697,7 +806,6 @@ export default defineComponent({
       groupByLabel: "",
       oldestFirst: false,
       currentUser: null as any,
-      itemsPerPage,
       
       drawerOpen: false,
       selectedContainer: null as any,
@@ -727,13 +835,6 @@ export default defineComponent({
       // containers that disappeared or no longer have an update. In-place SSE
       // updates do not reach this shallow watcher and prune explicitly.
       this.pruneSelection();
-    },
-    itemsPerPage(val: number) {
-      try {
-        localStorage.setItem("itemsPerPage", String(val));
-      } catch {
-        // ignore
-      }
     },
   },
 
@@ -771,8 +872,16 @@ export default defineComponent({
       if (!this.currentUser) return true;
       return this.currentUser.role === "admin" || this.currentUser.role === "rw";
     },
+    compact(): boolean {
+      return this.$vuetify.display.xs;
+    },
+    detailDrawerWidth(): number {
+      const width = this.$vuetify.display.width;
+      const railWidth = this.compact ? this.mainRect.left : 0;
+      return Math.min(width - railWidth, 640);
+    },
     headers() {
-      return [
+      const columns = [
         {
           title: "Watcher",
           key: "watcher",
@@ -833,6 +942,21 @@ export default defineComponent({
           align: "end",
         },
       ];
+      if (!this.compact) return columns;
+      return [
+        ...(this.canWrite ? [{ key: "data-table-select", width: 40, headerProps: { class: "compact-select-header" }, cellProps: { role: "cell" } }] : []),
+        ...(this.groupByLabel ? [{
+          key: "data-table-group",
+          width: 0,
+          headerProps: { class: "d-none" },
+          cellProps: { class: "d-none" },
+        }] : []),
+        ...columns
+          .filter(({ key }) => key === "displayName" || key === "actions")
+          .map((column) => column.key === "actions"
+            ? { ...column, title: "", width: 40, cellProps: { class: "compact-actions-cell", role: "cell" } }
+            : { ...column, cellProps: { class: "compact-summary-cell", role: "cell" } }),
+      ];
     },
     groupBy() {
       if (this.groupByLabel) {
@@ -858,6 +982,9 @@ export default defineComponent({
         .filter((s) => Boolean(s));
       return [...new Set(allStacks)].sort();
     },
+    updateCount() {
+      return this.containers.filter((c) => c.updateAvailable).length;
+    },
     updateKinds() {
       const kinds: string[] = [];
       this.containers
@@ -879,6 +1006,29 @@ export default defineComponent({
     selectedContainers(): any[] {
       const selected = new Set(this.selectedIds);
       return this.containers.filter((c: any) => selected.has(c.id) && this.isSelectable(c));
+    },
+    selectedContainerUpstreamUrl(): string | undefined {
+      return this.getSafeExternalUrl(this.selectedContainer?.upstreamUrl);
+    },
+    selectedContainerChangelogUrl(): string | undefined {
+      if (!this.selectedContainer) return undefined;
+      const raw = this.selectedContainer.updateAvailable
+        ? this.selectedContainer.result?.changelogUrl || this.selectedContainer.changelogUrl
+        : this.selectedContainer.changelogUrl;
+      return this.getSafeExternalUrl(raw);
+    },
+    selectedContainerDocUrl(): string | undefined {
+      if (!this.selectedContainer) return undefined;
+      return this.getSafeExternalUrl(
+        this.selectedContainer.documentationUrl || this.selectedContainer.link,
+      );
+    },
+    hasSelectedContainerLinks(): boolean {
+      return Boolean(
+        this.selectedContainerUpstreamUrl ||
+        this.selectedContainerChangelogUrl ||
+        this.selectedContainerDocUrl,
+      );
     },
     selectedStacks(): string[] {
       return [...new Set(this.selectedContainers.map((c: any) => c.stack).filter(Boolean))] as string[];
@@ -951,6 +1101,21 @@ export default defineComponent({
 
   methods: {
     getRegistryProviderIcon,
+    getSafeExternalUrl,
+
+    getUpstreamTooltip(url?: string): string {
+      const safeUrl = this.getSafeExternalUrl(url);
+      if (!safeUrl) return "Source code";
+      try {
+        const parsed = new URL(safeUrl);
+        const path = parsed.pathname.replace(/\/+$/, "");
+        const truncatedPath = path.length > 48 ? `${path.slice(0, 47)}…` : path;
+        const target = `${parsed.host}${truncatedPath}`;
+        return target ? `Source code · ${target}` : "Source code";
+      } catch {
+        return "Source code";
+      }
+    },
 
     openContainerDrawer(container: any) {
       this.selectedContainer = container;
@@ -1065,6 +1230,17 @@ export default defineComponent({
         default:
           return "info";
       }
+    },
+
+    getCompactStatus(container: VersionContainerLike & { updateAvailable?: boolean; isSnoozed?: boolean; isCoolingDown?: boolean }) {
+      if (container.updateAvailable) return undefined;
+      const { label } = this.getSnoozedVersion(container);
+      if (container.isSnoozed || label) {
+        return { label: label ? `Snoozed (${label})` : "Snoozed", color: "warning" as const };
+      }
+      return container.isCoolingDown
+        ? { label: "Cooling down", color: "info" as const }
+        : { label: "Up to date" };
     },
 
     getNewVersionClass(container: any) {
@@ -1337,8 +1513,206 @@ export default defineComponent({
 </script>
 
 <style scoped>
+.compact-detail-drawer :deep(.v-navigation-drawer__content) {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.detail-heading {
+  display: flex;
+  order: -1;
+  align-items: center;
+  flex: 1;
+  overflow: hidden;
+  margin-inline-end: 8px;
+}
+
+.detail-actions {
+  display: contents;
+}
+
+.detail-actions > .v-btn {
+  margin-inline-end: 4px;
+}
+
+.compact-detail-drawer .detail-toolbar :deep(.v-toolbar__content) {
+  display: flow-root;
+  height: auto !important;
+  min-height: 64px;
+  padding-block: 8px;
+}
+
+.compact-detail-drawer .detail-actions {
+  display: flex;
+  float: inline-end;
+  margin-inline-start: 6px;
+}
+
+.compact-detail-drawer .detail-actions > .v-btn {
+  width: 32px;
+  height: 32px;
+  margin-inline-end: 0;
+}
+
+.compact-detail-drawer .detail-heading {
+  display: block;
+  overflow: visible;
+  margin-inline-end: 0;
+}
+
+.compact-detail-drawer .detail-icon {
+  float: inline-end;
+  margin-block: 3px;
+  margin-inline-start: 6px;
+}
+
+/* Keep the line boxes in the same flow as the floated actions so they can
+   use the full width once they clear the buttons. */
+.compact-detail-drawer .detail-wording .text-subtitle-1 {
+  line-height: 32px;
+}
+
+.compact-detail-drawer .detail-wording {
+  overflow-wrap: anywhere;
+}
+
+/* The slide group's tab buttons stay 36px tall even when its root shrinks. */
+.compact-detail-drawer .detail-tabs {
+  flex: none;
+}
+
+.compact-detail-drawer .detail-shell {
+  min-height: 0;
+}
+
+.compact-detail-drawer .detail-body {
+  flex: 1 1 0;
+  min-height: 0;
+  max-height: none;
+  overflow-wrap: anywhere;
+}
+
+.compact-detail-drawer :deep(.detail-body .v-list-item-subtitle),
+.compact-detail-drawer :deep(.detail-body .v-list-item-title) {
+  display: block;
+  white-space: normal;
+}
+
+.compact-containers :deep(table) {
+  border-collapse: separate;
+  border-spacing: 0 6px;
+  table-layout: fixed;
+}
+
+.compact-containers :deep(table),
+.compact-containers :deep(tbody) {
+  display: block;
+}
+
+.compact-containers :deep(thead),
+.compact-containers :deep(.v-data-table-group-header-row) {
+  display: table;
+  width: 100%;
+  table-layout: fixed;
+}
+
+/* The compact table no longer stretches its empty row and cell. */
+.compact-containers :deep(.v-data-table-rows-no-data),
+.compact-containers :deep(.v-data-table-rows-no-data > td) {
+  display: block;
+  height: auto !important;
+}
+
+.compact-containers :deep(th.compact-select-header) {
+  padding-inline: 0 !important;
+}
+
+.compact-containers :deep(th.compact-select-header .v-selection-control) {
+  justify-content: center;
+}
+
+.compact-selectable :deep(th.compact-select-header + th:not(.d-none)),
+.compact-selectable :deep(th.compact-select-header + th.d-none + th) {
+  padding-inline-start: 0;
+}
+
+.compact-containers :deep(.v-data-table__tr) {
+  border-radius: 8px;
+  margin-block: 6px;
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.compact-containers :deep(.compact-summary-cell) {
+  display: block;
+  height: auto !important;
+  padding-inline: 12px;
+  border: thin solid rgba(var(--v-border-color), var(--v-border-opacity));
+  border-radius: 8px;
+}
+
+.compact-containers :deep(.v-data-table__tr > :is(.v-data-table__td--select-row, .compact-actions-cell)) {
+  position: absolute;
+  inset-block-start: 0;
+  z-index: 1;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  width: 40px !important;
+  border-bottom: 0 !important;
+  height: 40px;
+  padding: 0;
+}
+
+.compact-containers :deep(.v-data-table__tr > .v-data-table__td--select-row) {
+  inset-inline-start: 0;
+}
+
+.compact-containers :deep(.compact-actions-cell) {
+  inset-inline-end: 0;
+}
+
+.compact-containers :deep(.summary-name) {
+  padding-inline-end: 28px;
+}
+
+.compact-selectable :deep(.summary-name) {
+  padding-inline-start: 28px;
+}
+
+.compact-containers :deep(.v-data-table__wrapper),
+.compact-containers :deep(.v-table__wrapper) {
+  padding-inline: 8px;
+}
+
+.compact-containers :deep(.v-data-table-footer) {
+  flex-wrap: wrap;
+  padding-inline: 4px;
+}
+
+.compact-containers .group-header-cell > div {
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
+}
+
 .cursor-pointer {
   cursor: pointer;
+}
+
+.compact-action-group {
+  display: contents;
+}
+
+.source-link-btn {
+  color: rgba(var(--v-theme-on-surface), 0.68);
+  transition: color 0.15s ease;
+}
+
+.source-link-btn:hover,
+.source-link-btn:focus-visible {
+  color: rgb(var(--v-theme-primary));
 }
 
 .version-subtext {

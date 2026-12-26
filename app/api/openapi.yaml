@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
     title: WUD REST API
-    version: 9.10.1
+    version: 9.11.0
     description: |
         Welcome to the *WUD* REST API documentation.
 
@@ -206,6 +206,24 @@ paths:
                         application/json:
                             schema:
                                 type: object
+                                properties:
+                                    configuration:
+                                        type: object
+                                        properties:
+                                            ui:
+                                                type: object
+                                                properties:
+                                                    itemsperpage:
+                                                        type: integer
+                                                        enum:
+                                                            - 10
+                                                            - 25
+                                                            - 50
+                                                            - 100
+                                                            - -1
+                                                        default: 10
+                                                additionalProperties: true
+                                        additionalProperties: true
                                 additionalProperties: true
             x-eov-operation-handler: app
     /api/server:
@@ -221,6 +239,24 @@ paths:
                         application/json:
                             schema:
                                 type: object
+                                properties:
+                                    configuration:
+                                        type: object
+                                        properties:
+                                            ui:
+                                                type: object
+                                                properties:
+                                                    itemsperpage:
+                                                        type: integer
+                                                        enum:
+                                                            - 10
+                                                            - 25
+                                                            - 50
+                                                            - 100
+                                                            - -1
+                                                        default: 10
+                                                additionalProperties: true
+                                        additionalProperties: true
                                 additionalProperties: true
             x-eov-operation-handler: app
     /api/store:
@@ -236,6 +272,24 @@ paths:
                         application/json:
                             schema:
                                 type: object
+                                properties:
+                                    configuration:
+                                        type: object
+                                        properties:
+                                            ui:
+                                                type: object
+                                                properties:
+                                                    itemsperpage:
+                                                        type: integer
+                                                        enum:
+                                                            - 10
+                                                            - 25
+                                                            - 50
+                                                            - 100
+                                                            - -1
+                                                        default: 10
+                                                additionalProperties: true
+                                        additionalProperties: true
                                 additionalProperties: true
             x-eov-operation-handler: app
     /api/log:
@@ -809,6 +863,59 @@ paths:
                                 type: string
                 '401':
                     description: Unauthorized
+    /api/profile/preferences:
+        put:
+            tags:
+                - Profile
+            summary: Update current user preferences
+            description: Partially updates the authenticated user's UI preferences (theme and/or itemsPerPage).
+            operationId: updateProfilePreferences
+            security:
+                - cookieAuth: []
+                - bearerAuth: []
+                - basicAuth: []
+            requestBody:
+                required: true
+                content:
+                    application/json:
+                        schema:
+                            type: object
+                            properties:
+                                theme:
+                                    type: string
+                                    enum:
+                                        - light
+                                        - dark
+                                        - system
+                                itemsPerPage:
+                                    type: integer
+                                    enum:
+                                        - 10
+                                        - 25
+                                        - 50
+                                        - 100
+                                        - -1
+                            additionalProperties: false
+            responses:
+                '200':
+                    description: Updated user profile
+                    content:
+                        application/json:
+                            schema:
+                                type: object
+                                additionalProperties: true
+                '400':
+                    description: Invalid preferences payload
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                '401':
+                    description: Unauthorized
+                '403':
+                    description: Forbidden
+                '404':
+                    description: User not found
     /api/profile/password:
         put:
             tags:
@@ -1019,12 +1126,33 @@ components:
                     type: string
                 watcher:
                     type: string
+                isOfficial:
+                    type: boolean
+                    description: Whether the container uses an official Docker Hub library image.
+                documentationUrl:
+                    type: string
+                    format: uri
+                    description: Documentation URL resolved from explicit WUD labels (`wud.link.doc` / `wud.link.template`), or auto-discovered from `org.opencontainers.image.documentation`, `org.opencontainers.image.url` (when distinct from `upstreamUrl`), or the official Docker Hub page.
+                changelogUrl:
+                    type: string
+                    format: uri
+                    description: Changelog or release notes URL resolved from explicit WUD labels (`wud.link.changelog`).
+                upstreamUrl:
+                    type: string
+                    format: uri
+                    description: Upstream source repository URL resolved from explicit WUD labels (`wud.link.upstream`), or auto-discovered from `org.opencontainers.image.source` or `org.label-schema.vcs-url` (with trailing `.git` stripped).
                 stack:
                     type: string
                     description: Docker Compose project / stack name
                 delay:
                     type: string
                     description: Cool-down duration before update is considered available (e.g. 3d, 24h)
+                delayFrom:
+                    type: string
+                    enum: [created, detected]
+                    description: |
+                        Where the cool-down starts (`WUD_WATCHER_{name}_DELAYFROM` / `wud.watch.delay.from`).
+                        `created` (default when unset) uses `result.created`; `detected` uses `result.detectedAt`.
                 isCoolingDown:
                     type: boolean
                     description: Whether the update is currently held in cool-down period
@@ -1165,9 +1293,23 @@ components:
                                 carries one. Images whose label is a floating value such as `latest` or
                                 `nightly` report that value verbatim, so compare `created` against the
                                 local `image.created` in that case.
+                        detectedAt:
+                            type: string
+                            format: date-time
+                            description: |
+                                When WUD first saw this result (same tag and digest), as UTC ISO-8601.
+                                Kept across checks that only add or clear a registry error.
+                                Not set in one-shot mode, which has no state store.
                         link:
                             type: string
                             description: Link to the image on the registry, when a link template is available.
+                        changelogUrl:
+                            type: string
+                            format: uri
+                            description: Candidate-version changelog or release notes URL rendered from `wud.link.changelog` against `result.tag`.
+                        preloaded:
+                            type: boolean
+                            description: Whether the candidate update image has been preloaded by a trigger.
                 created:
                     type: string
                 architecture:

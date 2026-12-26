@@ -7,19 +7,89 @@ import * as tag from '../tag';
 
 const log = logger.child({ component: 'model-container' });
 
-const uriSchema = joi.string().uri();
+const httpUriSchema = joi.string().uri({ scheme: ['http', 'https'] });
 
 /**
- * Validate whether a string is a valid URI.
+ * Validate whether a string is a valid HTTP(S) URI.
  *
  * @param uri string | undefined | null
  * @returns boolean
  */
 export function isValidUri(uri: string | undefined | null): boolean {
-    if (!uri || typeof uri !== 'string' || uri.trim() === '') {
+    if (!uri || typeof uri !== 'string') {
         return false;
     }
-    return !uriSchema.validate(uri.trim()).error;
+    const trimmed = uri.trim();
+    if (trimmed === '') {
+        return false;
+    }
+    for (let i = 0; i < trimmed.length; i++) {
+        const code = trimmed.charCodeAt(i);
+        if (code <= 0x1f || code === 0x7f) {
+            return false;
+        }
+    }
+    let parsed: URL;
+    try {
+        parsed = new URL(trimmed);
+    } catch {
+        return false;
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        return false;
+    }
+    if (!parsed.hostname || parsed.username !== '' || parsed.password !== '') {
+        return false;
+    }
+    return !httpUriSchema.validate(trimmed).error;
+}
+
+/**
+ * Sanitize and validate an untrusted HTTP(S) URL (such as one extracted from
+ * OCI or legacy image labels).
+ *
+ * - Rejects non-strings, empty/whitespace-only strings, and ASCII control chars.
+ * - Strictly allows only `http:` and `https:` protocols.
+ * - Requires a non-empty hostname and rejects embedded credentials.
+ * - Optionally strips a trailing `.git` (or `.git/`) suffix from repository paths.
+ * - Validates the normalized URL with Joi's HTTP(S) URI schema.
+ */
+export function sanitizeHttpUrl(
+    raw: unknown,
+    options?: { stripGitSuffix?: boolean },
+): string | undefined {
+    if (typeof raw !== 'string') {
+        return undefined;
+    }
+    const trimmed = raw.trim();
+    if (trimmed === '') {
+        return undefined;
+    }
+    for (let i = 0; i < trimmed.length; i++) {
+        const code = trimmed.charCodeAt(i);
+        if (code <= 0x1f || code === 0x7f) {
+            return undefined;
+        }
+    }
+    let parsed: URL;
+    try {
+        parsed = new URL(trimmed);
+    } catch {
+        return undefined;
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        return undefined;
+    }
+    if (!parsed.hostname || parsed.username || parsed.password) {
+        return undefined;
+    }
+    if (options?.stripGitSuffix && /[^/]\.git\/?$/i.test(parsed.pathname)) {
+        parsed.pathname = parsed.pathname.replace(/\.git\/?$/i, '');
+    }
+    if (httpUriSchema.validate(parsed.href).error) {
+        return undefined;
+    }
+    return parsed.href;
 }
 const {
     parse: parseSemver,
@@ -74,11 +144,27 @@ export interface ContainerImageUpstream {
     tag: string;
 }
 
+export const CONTAINER_DELAY_FROM = ['created', 'detected'] as const;
+export type ContainerDelayFrom = (typeof CONTAINER_DELAY_FROM)[number];
+
+/**
+ * Normalize a cool-down start point (label or watcher setting).
+ * @returns the lowercased value, or undefined when empty or not a known value.
+ */
+export function parseDelayFrom(
+    value: string | undefined,
+): ContainerDelayFrom | undefined {
+    const normalized = value?.trim().toLowerCase();
+    return CONTAINER_DELAY_FROM.find((known) => known === normalized);
+}
+
 export interface ContainerResult {
     tag?: string;
     digest?: string;
     indexDigest?: string;
     created?: string;
+    /** When the watcher first saw this exact result (tag + digest). */
+    detectedAt?: string;
     version?: string;
     link?: string;
     changelogUrl?: string;
@@ -121,6 +207,8 @@ export interface Container {
     upstreamUrl?: string;
     stack?: string;
     delay?: string;
+    /** Start of the cool-down: image creation date (default) or first detection. */
+    delayFrom?: ContainerDelayFrom;
     isCoolingDown?: boolean;
     coolingDownUntil?: number;
     overrideCooldown?: boolean;
@@ -222,11 +310,17 @@ const schema = joi.object({
     status: joi.string().default('unknown'),
     watcher: joi.string().min(1).required(),
     isOfficial: joi.boolean().default(false),
-    documentationUrl: joi.string().uri().optional().allow(''),
-    changelogUrl: joi.string().uri().optional().allow(''),
-    upstreamUrl: joi.string().uri().optional().allow(''),
+    documentationUrl: httpUriSchema.optional().allow(''),
+    changelogUrl: httpUriSchema.optional().allow(''),
+    upstreamUrl: httpUriSchema.optional().allow(''),
     stack: joi.string().allow('').optional(),
     delay: joi.string().allow('', null).optional(),
+    delayFrom: joi
+        .string()
+        .lowercase()
+        .valid(...CONTAINER_DELAY_FROM)
+        .allow(null)
+        .optional(),
     isCoolingDown: joi.boolean().default(false),
     coolingDownUntil: joi.number().optional(),
     overrideCooldown: joi.boolean().optional(),
@@ -234,7 +328,7 @@ const schema = joi.object({
     excludeTags: joi.string(),
     transformTags: joi.string(),
     linkTemplate: joi.string(),
-    link: joi.string(),
+    link: httpUriSchema.optional().allow(''),
     triggerInclude: joi.string(),
     triggerExclude: joi.string(),
     snoozedVersion: joi.string().allow('', null).optional(),
@@ -289,9 +383,10 @@ const schema = joi.object({
         digest: joi.string(),
         indexDigest: joi.string(),
         created: joi.string().isoDate(),
+        detectedAt: joi.string().isoDate(),
         version: joi.string(),
-        link: joi.string(),
-        changelogUrl: joi.string().uri().optional().allow(''),
+        link: httpUriSchema.optional().allow(''),
+        changelogUrl: httpUriSchema.optional().allow(''),
         preloaded: joi.boolean().optional(),
         candidates: joi
             .object({
@@ -301,7 +396,7 @@ const schema = joi.object({
             })
             .optional(),
         hook: joi.object({
-            phase: joi.string().valid('pre', 'post'),
+            phase: joi.string().valid('pre', 'post', 'failure', 'rollback'),
             parentTrigger: joi.string(),
         }),
     }),
@@ -360,6 +455,12 @@ const TEMPLATE_LABEL_KEYS = [
     'wud.getwud.io/link.template',
 ];
 
+export const OCI_SOURCE_LABEL = 'org.opencontainers.image.source';
+export const LEGACY_VCS_URL_LABEL = 'org.label-schema.vcs-url';
+export const OCI_DOCUMENTATION_LABEL = 'org.opencontainers.image.documentation';
+export const OCI_URL_LABEL = 'org.opencontainers.image.url';
+export const OCI_UPSTREAM_LABEL_KEYS = [OCI_SOURCE_LABEL, LEGACY_VCS_URL_LABEL];
+
 function getFirstLabel(
     labels: Record<string, string> | undefined,
     keys: string[],
@@ -372,6 +473,47 @@ function getFirstLabel(
         }
     }
     return undefined;
+}
+
+function getFirstValidOciUrl(
+    labels: Record<string, string> | undefined,
+    keys: string[],
+    containerName: string,
+    options?: { stripGitSuffix?: boolean },
+): string | undefined {
+    if (!labels) {
+        return undefined;
+    }
+    for (const key of keys) {
+        const raw = labels[key];
+        if (raw === undefined || raw === null) {
+            continue;
+        }
+        const rawStr = typeof raw === 'string' ? raw : String(raw);
+        if (rawStr.trim() === '') {
+            continue;
+        }
+        const sanitized = sanitizeHttpUrl(raw, options);
+        if (sanitized) {
+            return sanitized;
+        }
+        log.debug(
+            `Ignoring invalid OCI label "${key}" ("${rawStr}") for container ${containerName}`,
+        );
+    }
+    return undefined;
+}
+
+function areUrlsEquivalent(a: string, b: string): boolean {
+    try {
+        const urlA = new URL(a);
+        const urlB = new URL(b);
+        urlA.pathname = urlA.pathname.replace(/\/+$/, '');
+        urlB.pathname = urlB.pathname.replace(/\/+$/, '');
+        return urlA.href === urlB.href;
+    } catch {
+        return a === b;
+    }
 }
 
 /**
@@ -703,61 +845,139 @@ export function resolveContainerMetadata(container: Container): Container {
     }
     container.changelogUrl = resolvedChangelog || undefined;
 
-    if (container.result && container.result.tag && rawChangelog) {
-        let candidateChangelog = renderLinkTemplate(
-            rawChangelog,
-            container,
-            container.result.tag,
-        );
-        if (candidateChangelog && !isValidUri(candidateChangelog)) {
-            candidateChangelog = undefined;
+    if (container.result) {
+        if (container.result.tag && rawChangelog) {
+            let candidateChangelog = renderLinkTemplate(
+                rawChangelog,
+                container,
+                container.result.tag,
+            );
+            if (candidateChangelog && !isValidUri(candidateChangelog)) {
+                candidateChangelog = undefined;
+            }
+            if (candidateChangelog) {
+                container.result.changelogUrl = candidateChangelog;
+            }
         }
-        if (candidateChangelog) {
-            container.result.changelogUrl = candidateChangelog;
+        if (
+            container.result.changelogUrl &&
+            !isValidUri(container.result.changelogUrl)
+        ) {
+            container.result.changelogUrl = undefined;
+        }
+        const resultLinkDescriptor = Object.getOwnPropertyDescriptor(
+            container.result,
+            'link',
+        );
+        if (
+            (!resultLinkDescriptor ||
+                resultLinkDescriptor.writable ||
+                resultLinkDescriptor.set) &&
+            container.result.link &&
+            !isValidUri(container.result.link)
+        ) {
+            container.result.link = undefined;
         }
     }
 
     // 3. upstreamUrl resolution
-    const rawUpstream =
-        getFirstLabel(labels, UPSTREAM_LABEL_KEYS) || container.upstreamUrl;
-    let resolvedUpstream = renderLinkTemplate(rawUpstream, container);
-    if (resolvedUpstream && !isValidUri(resolvedUpstream)) {
-        log.warn(
-            `Invalid upstream URL "${resolvedUpstream}" for container ${container.name || container.id}, ignoring`,
+    const containerIdentifier = container.name || container.id;
+    const explicitUpstream =
+        getFirstLabel(labels, UPSTREAM_LABEL_KEYS) ||
+        (typeof container.upstreamUrl === 'string' &&
+        container.upstreamUrl.trim() !== ''
+            ? container.upstreamUrl.trim()
+            : undefined);
+    let resolvedUpstream: string | undefined;
+    if (explicitUpstream) {
+        resolvedUpstream = renderLinkTemplate(explicitUpstream, container);
+        if (resolvedUpstream && !isValidUri(resolvedUpstream)) {
+            log.warn(
+                `Invalid upstream URL "${resolvedUpstream}" for container ${containerIdentifier}, ignoring`,
+            );
+            resolvedUpstream = undefined;
+        }
+    } else {
+        resolvedUpstream = getFirstValidOciUrl(
+            labels,
+            OCI_UPSTREAM_LABEL_KEYS,
+            containerIdentifier,
+            { stripGitSuffix: true },
         );
-        resolvedUpstream = undefined;
     }
     container.upstreamUrl = resolvedUpstream || undefined;
 
     // 4. documentationUrl resolution
-    const rawDoc =
+    const explicitDoc =
         getFirstLabel(labels, DOC_LABEL_KEYS) ||
         getFirstLabel(labels, TEMPLATE_LABEL_KEYS) ||
-        container.linkTemplate ||
-        container.documentationUrl;
-    let resolvedDoc = renderLinkTemplate(rawDoc, container);
-    if (!resolvedDoc && container.isOfficial && image?.name) {
-        const repoName = image.name.trim().replace(/^library\//, '');
-        if (repoName) {
-            resolvedDoc = `https://hub.docker.com/_/${repoName}`;
+        (typeof container.linkTemplate === 'string' &&
+        container.linkTemplate.trim() !== ''
+            ? container.linkTemplate.trim()
+            : undefined) ||
+        (typeof container.documentationUrl === 'string' &&
+        container.documentationUrl.trim() !== ''
+            ? container.documentationUrl.trim()
+            : undefined);
+    let resolvedDoc: string | undefined;
+    if (explicitDoc) {
+        resolvedDoc = renderLinkTemplate(explicitDoc, container);
+        if (resolvedDoc && !isValidUri(resolvedDoc)) {
+            log.warn(
+                `Invalid documentation URL "${resolvedDoc}" for container ${containerIdentifier}, ignoring`,
+            );
+            resolvedDoc = undefined;
         }
-    }
-    if (resolvedDoc && !isValidUri(resolvedDoc)) {
-        log.warn(
-            `Invalid documentation URL "${resolvedDoc}" for container ${container.name || container.id}, ignoring`,
+    } else {
+        resolvedDoc = getFirstValidOciUrl(
+            labels,
+            [OCI_DOCUMENTATION_LABEL],
+            containerIdentifier,
         );
-        resolvedDoc = undefined;
+        if (!resolvedDoc) {
+            const ociUrl = getFirstValidOciUrl(
+                labels,
+                [OCI_URL_LABEL],
+                containerIdentifier,
+            );
+            if (
+                ociUrl &&
+                (!resolvedUpstream ||
+                    !areUrlsEquivalent(ociUrl, resolvedUpstream))
+            ) {
+                resolvedDoc = ociUrl;
+            }
+        }
+        if (!resolvedDoc && container.isOfficial && image?.name) {
+            const repoName = image.name.trim().replace(/^library\//, '');
+            if (repoName) {
+                const hubDoc = `https://hub.docker.com/_/${repoName}`;
+                if (isValidUri(hubDoc)) {
+                    resolvedDoc = hubDoc;
+                } else {
+                    log.warn(
+                        `Invalid documentation URL "${hubDoc}" for container ${containerIdentifier}, ignoring`,
+                    );
+                }
+            }
+        }
     }
     container.documentationUrl = resolvedDoc || undefined;
 
     // 5. Historical link fallback: documentationUrl || upstreamUrl || link
-    if (!container.linkTemplate) {
-        const descriptor = Object.getOwnPropertyDescriptor(container, 'link');
-        if (!descriptor || descriptor.writable || descriptor.set) {
+    const descriptor = Object.getOwnPropertyDescriptor(container, 'link');
+    if (!descriptor || descriptor.writable || descriptor.set) {
+        if (!container.linkTemplate) {
+            const validExistingLink =
+                typeof container.link === 'string' && isValidUri(container.link)
+                    ? container.link.trim()
+                    : undefined;
             container.link =
                 container.documentationUrl ||
                 container.upstreamUrl ||
-                container.link;
+                validExistingLink;
+        } else if (container.link && !isValidUri(container.link)) {
+            container.link = undefined;
         }
     }
 
@@ -773,11 +993,12 @@ function getLink(container: Container, originalTagValue: string) {
     if (!container || !container.linkTemplate) {
         return undefined;
     }
-    return renderLinkTemplate(
+    const rendered = renderLinkTemplate(
         container.linkTemplate,
         container,
         originalTagValue,
     );
+    return rendered && isValidUri(rendered) ? rendered : undefined;
 }
 
 /**
@@ -887,6 +1108,27 @@ function isCandidateUpdateAvailable(container: Container): boolean {
 }
 
 /**
+ * Start of the cool-down window in ms, or undefined when it cannot be computed.
+ * 'detected' counts from the first time this result was seen; a result the store
+ * has not stamped yet was just detected, so it starts now (fails closed).
+ * @param container
+ */
+function getCooldownStart(container: Container): number | undefined {
+    if (container.delayFrom === 'detected') {
+        if (!container.result?.detectedAt) {
+            return Date.now();
+        }
+        const detected = new Date(container.result.detectedAt).getTime();
+        return isNaN(detected) ? Date.now() : detected;
+    }
+    if (!container.result?.created) {
+        return undefined;
+    }
+    const created = new Date(container.result.created).getTime();
+    return isNaN(created) ? undefined : created;
+}
+
+/**
  * Computed function to check whether there is an update.
  * @param container
  * @returns {boolean}
@@ -895,18 +1137,15 @@ function addUpdateAvailableProperty(container: Container) {
     Object.defineProperty(container, 'coolingDownUntil', {
         enumerable: true,
         get(this: Container) {
-            if (!this.delay || !this.result?.created) {
+            if (!this.delay || !this.result) {
                 return undefined;
             }
             const delayMs = parseDurationMs(this.delay);
             if (delayMs === undefined) {
                 return undefined;
             }
-            const createdDate = new Date(this.result.created).getTime();
-            if (isNaN(createdDate)) {
-                return undefined;
-            }
-            return createdDate + delayMs;
+            const start = getCooldownStart(this);
+            return start === undefined ? undefined : start + delayMs;
         },
     });
 
@@ -959,8 +1198,13 @@ function addLinkProperty(container: Container) {
                 // No-op setter to avoid 'only a getter' errors
             },
         });
-    } else if (!container.link) {
+    } else {
+        const validExistingLink =
+            typeof container.link === 'string' && isValidUri(container.link)
+                ? container.link.trim()
+                : undefined;
         container.link =
+            validExistingLink ||
             container.documentationUrl ||
             container.upstreamUrl ||
             container.changelogUrl;
@@ -973,6 +1217,10 @@ function addLinkProperty(container: Container) {
         );
         const rawResultLink =
             descriptor && !descriptor.get ? descriptor.value : undefined;
+        const validRawResultLink =
+            typeof rawResultLink === 'string' && isValidUri(rawResultLink)
+                ? rawResultLink.trim()
+                : undefined;
 
         Object.defineProperty(container.result, 'link', {
             enumerable: true,
@@ -984,7 +1232,7 @@ function addLinkProperty(container: Container) {
                         : undefined) ||
                     container.result?.changelogUrl ||
                     container.changelogUrl ||
-                    rawResultLink
+                    validRawResultLink
                 );
             },
             set(_val: string) {

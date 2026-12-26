@@ -3,14 +3,26 @@ import { HttpsProxyAgent } from 'https-proxy-agent';
 import { SocksProxyAgent } from 'socks-proxy-agent';
 import { Container } from '../../../model/container';
 import { ComponentConfiguration } from '../../../registry/Component';
-import Trigger, { RollbackReport } from '../Trigger';
+import Trigger, { RollbackReport, TriggerConfiguration } from '../Trigger';
 import { maskProxy } from '../../../http/proxy';
+import { escapeTelegramHtml, formatTelegramHtmlBold } from './html';
+
+export interface TelegramConfiguration extends TriggerConfiguration {
+    bottoken?: string;
+    chatid?: string;
+    messagethreadid?: string | number;
+    disabletitle?: boolean;
+    disablelinkpreview?: boolean;
+    messageformat?: string;
+    proxy?: string;
+}
 
 interface TelegramSendMessagePayload {
     chat_id: string;
     text: string;
     parse_mode: string;
     message_thread_id?: string | number;
+    link_preview_options?: { is_disabled: boolean };
 }
 
 interface TelegramErrorResponse {
@@ -31,6 +43,7 @@ function createProxyAgent(proxyUrl: string) {
 }
 
 class Telegram extends Trigger {
+    public configuration: TelegramConfiguration = {};
     private proxyAgent?: ReturnType<typeof createProxyAgent>;
 
     getConfigurationSchema() {
@@ -44,6 +57,7 @@ class Telegram extends Trigger {
                 ])
                 .optional(),
             disabletitle: this.joi.boolean().default(false),
+            disablelinkpreview: this.joi.boolean().default(false),
             messageformat: this.joi
                 .string()
                 .valid('Markdown', 'HTML')
@@ -184,7 +198,7 @@ class Telegram extends Trigger {
 
     private async sendMessage(text: string, threadId?: string | number) {
         const message: TelegramSendMessagePayload = {
-            chat_id: this.configuration.chatid,
+            chat_id: this.configuration.chatid!,
             text,
             parse_mode: this.getParseMode(),
         };
@@ -196,6 +210,9 @@ class Telegram extends Trigger {
             effectiveThreadId !== ''
         ) {
             message.message_thread_id = effectiveThreadId;
+        }
+        if (this.configuration.disablelinkpreview === true) {
+            message.link_preview_options = { is_disabled: true };
         }
         const requestConfig = this.proxyAgent
             ? {
@@ -245,7 +262,7 @@ class Telegram extends Trigger {
     private bold(text: string) {
         return this.isMarkdown()
             ? `*${this.escapeMarkdown(text)}*`
-            : `<b>${this.escapeHtml(text)}</b>`;
+            : formatTelegramHtmlBold(text);
     }
 
     private getParseMode() {
@@ -263,10 +280,7 @@ class Telegram extends Trigger {
     }
 
     private escapeHtml(text: string) {
-        return text
-            .replace(/&/g, '&amp;')
-            .replace(/</g, '&lt;')
-            .replace(/>/g, '&gt;');
+        return escapeTelegramHtml(text);
     }
 }
 

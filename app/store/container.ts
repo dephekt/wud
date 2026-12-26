@@ -59,6 +59,7 @@ function buildContainerFromRows(
         snoozedVersion: containerRow.snoozedVersion ?? undefined,
         snoozedUntil: containerRow.snoozedUntil ?? undefined,
         delay: containerRow.delay ?? undefined,
+        delayFrom: containerRow.delayFrom ?? undefined,
         updatedAt: normalizeSqliteTimestamp(containerRow.updatedAt),
     };
 
@@ -94,9 +95,15 @@ function buildContainerFromRows(
                 tag: historyRow.tag ?? undefined,
                 digest: historyRow.digest ?? undefined,
                 created: historyRow.created ?? undefined,
+                detectedAt: historyRow.detectedAt ?? undefined,
                 version: historyRow.version ?? undefined,
                 link: historyRow.link ?? undefined,
                 candidates: historyRow.candidates ?? undefined,
+                preloaded:
+                    historyRow.preloaded !== null &&
+                    historyRow.preloaded !== undefined
+                        ? Boolean(historyRow.preloaded)
+                        : undefined,
             };
         }
         if (historyRow.errorMessage) {
@@ -133,6 +140,8 @@ function buildContainerFromRows(
         delete raw.documentationUrl;
         delete raw.changelogUrl;
         delete raw.upstreamUrl;
+        delete raw.link;
+        delete raw.linkTemplate;
         if (raw.result) {
             delete raw.result.changelogUrl;
             delete raw.result.link;
@@ -170,6 +179,7 @@ export function completeContainerShapeForApi(container: Container): Container {
         snoozedVersion: container.snoozedVersion ?? undefined,
         snoozedUntil: container.snoozedUntil ?? undefined,
         delay: container.delay ?? undefined,
+        delayFrom: container.delayFrom ?? undefined,
     };
 
     if (container.image) {
@@ -203,9 +213,11 @@ export function completeContainerShapeForApi(container: Container): Container {
             tag: container.result.tag ?? undefined,
             digest: container.result.digest ?? undefined,
             created: container.result.created ?? undefined,
+            detectedAt: container.result.detectedAt ?? undefined,
             version: container.result.version ?? undefined,
             link: container.result.link ?? undefined,
             candidates: container.result.candidates ?? undefined,
+            preloaded: container.result.preloaded ?? undefined,
         };
     }
 
@@ -238,6 +250,22 @@ export function completeContainerShapeForApi(container: Container): Container {
 }
 
 /**
+ * Set result.detectedAt to the stored first detection time, or to now for a new result.
+ * Mutates the container so the caller (and the triggers it reports to) see the same value.
+ */
+function stampDetection(
+    container: Container,
+    storedDetectedAt?: string | null,
+) {
+    if (!container.result) {
+        return;
+    }
+    container.result.detectedAt = storedDetectedAt
+        ? normalizeSqliteTimestamp(storedDetectedAt)
+        : new Date().toISOString();
+}
+
+/**
  * Insert new Container.
  */
 export function insertContainer(container: any): Container {
@@ -265,6 +293,7 @@ export function insertContainer(container: any): Container {
             snoozedVersion: containerToSave.snoozedVersion,
             snoozedUntil: containerToSave.snoozedUntil,
             delay: containerToSave.delay,
+            delayFrom: containerToSave.delayFrom,
         })
         .run();
 
@@ -294,15 +323,18 @@ export function insertContainer(container: any): Container {
 
     // 3. Insert initial history
     if (containerToSave.result || containerToSave.error) {
+        stampDetection(containerToSave);
         db.insert(schema.containerResultsHistory)
             .values({
                 containerId: containerToSave.id,
                 tag: containerToSave.result?.tag,
                 digest: containerToSave.result?.digest,
                 created: containerToSave.result?.created,
+                detectedAt: containerToSave.result?.detectedAt,
                 version: containerToSave.result?.version,
                 link: containerToSave.result?.link,
                 candidates: containerToSave.result?.candidates,
+                preloaded: containerToSave.result?.preloaded ?? null,
                 updateAvailable: containerToSave.updateAvailable,
                 updateKind: containerToSave.updateKind?.kind,
                 localValue: containerToSave.updateKind?.localValue,
@@ -320,11 +352,15 @@ export function insertContainer(container: any): Container {
 /**
  * Update existing container.
  */
-export function updateContainer(container: any): Container {
+export function updateContainer(
+    container: any,
+    options?: { refreshLabels: boolean },
+): Container {
     const containerToReturn = validateContainer(container);
     const db = getDb();
     // Listeners keyed by name (MQTT topics) need the old one to clean up after a rename.
     const previousContainer = getContainer(containerToReturn.id);
+    const clearedLabelValue = options?.refreshLabels ? null : undefined;
 
     // 1. Update or upsert container record
     db.insert(schema.containers)
@@ -347,6 +383,7 @@ export function updateContainer(container: any): Container {
             snoozedVersion: containerToReturn.snoozedVersion,
             snoozedUntil: containerToReturn.snoozedUntil,
             delay: containerToReturn.delay,
+            delayFrom: containerToReturn.delayFrom,
             updatedAt: sql`CURRENT_TIMESTAMP`,
         })
         .onConflictDoUpdate({
@@ -357,14 +394,18 @@ export function updateContainer(container: any): Container {
                 displayIcon: containerToReturn.displayIcon,
                 status: containerToReturn.status,
                 watcher: containerToReturn.watcher,
-                stack: containerToReturn.stack,
-                includeTags: containerToReturn.includeTags,
-                excludeTags: containerToReturn.excludeTags,
-                transformTags: containerToReturn.transformTags,
-                linkTemplate: containerToReturn.linkTemplate,
-                link: containerToReturn.link,
-                triggerInclude: containerToReturn.triggerInclude,
-                triggerExclude: containerToReturn.triggerExclude,
+                stack: containerToReturn.stack ?? clearedLabelValue,
+                includeTags: containerToReturn.includeTags ?? null,
+                excludeTags: containerToReturn.excludeTags ?? null,
+                transformTags:
+                    containerToReturn.transformTags ?? clearedLabelValue,
+                linkTemplate:
+                    containerToReturn.linkTemplate ?? clearedLabelValue,
+                link: containerToReturn.link ?? clearedLabelValue,
+                triggerInclude:
+                    containerToReturn.triggerInclude ?? clearedLabelValue,
+                triggerExclude:
+                    containerToReturn.triggerExclude ?? clearedLabelValue,
                 labels: containerToReturn.labels,
                 snoozedVersion:
                     containerToReturn.snoozedVersion !== undefined
@@ -374,7 +415,8 @@ export function updateContainer(container: any): Container {
                     containerToReturn.snoozedUntil !== undefined
                         ? containerToReturn.snoozedUntil
                         : sql`snoozed_until`,
-                delay: containerToReturn.delay,
+                delay: containerToReturn.delay ?? clearedLabelValue,
+                delayFrom: containerToReturn.delayFrom ?? clearedLabelValue,
                 updatedAt: sql`CURRENT_TIMESTAMP`,
             },
         })
@@ -449,13 +491,55 @@ export function updateContainer(container: any): Container {
                 (containerToReturn.error?.message ?? null);
 
         if (isSameAsLatest) {
+            const sameCreated =
+                (latestHistory.created ?? null) ===
+                (containerToReturn.result?.created ?? null);
+            const sameImageTarget =
+                previousContainer !== undefined &&
+                previousContainer.image?.name ===
+                    containerToReturn.image?.name &&
+                previousContainer.image?.registry?.name ===
+                    containerToReturn.image?.registry?.name &&
+                (previousContainer.image?.upstream?.ref ?? null) ===
+                    (containerToReturn.image?.upstream?.ref ?? null);
+
+            let preloadedToPersist: boolean | null = null;
+            if (containerToReturn.result) {
+                if (
+                    containerToReturn.result.preloaded === undefined &&
+                    sameCreated &&
+                    containerToReturn.updateAvailable === true &&
+                    sameImageTarget &&
+                    latestHistory.preloaded !== null &&
+                    latestHistory.preloaded !== undefined
+                ) {
+                    const preserved = Boolean(latestHistory.preloaded);
+                    containerToReturn.result.preloaded = preserved;
+                    preloadedToPersist = preserved;
+                } else if (
+                    containerToReturn.result.preloaded !== undefined &&
+                    containerToReturn.updateAvailable === true
+                ) {
+                    preloadedToPersist = Boolean(
+                        containerToReturn.result.preloaded,
+                    );
+                } else {
+                    delete containerToReturn.result.preloaded;
+                    preloadedToPersist = null;
+                }
+            }
+
+            // Same result: keep the first detection time (stamp it now if the row has none)
+            stampDetection(containerToReturn, latestHistory.detectedAt);
             // Simply update checked_at on the existing record, and keep result metadata and updateAvailable in sync
             db.update(schema.containerResultsHistory)
                 .set({
                     checkedAt: sql`CURRENT_TIMESTAMP`,
+                    detectedAt: containerToReturn.result?.detectedAt,
                     created: containerToReturn.result?.created,
                     version: containerToReturn.result?.version,
                     candidates: containerToReturn.result?.candidates ?? null,
+                    preloaded: preloadedToPersist,
                     updateAvailable: containerToReturn.updateAvailable,
                     updateKind: containerToReturn.updateKind?.kind,
                     localValue: containerToReturn.updateKind?.localValue,
@@ -465,16 +549,40 @@ export function updateContainer(container: any): Container {
                 .where(eq(schema.containerResultsHistory.id, latestHistory.id))
                 .run();
         } else {
-            // Result or error changed: append new history entry
+            // When only the error changed (same tag and digest), the result was already
+            // detected: carry its detection time so a failed check does not restart the cool-down.
+            const sameResultAsLatest =
+                latestHistory &&
+                containerToReturn.result &&
+                latestHistory.tag === (containerToReturn.result.tag ?? null) &&
+                latestHistory.digest ===
+                    (containerToReturn.result.digest ?? null);
+            stampDetection(
+                containerToReturn,
+                sameResultAsLatest ? latestHistory.detectedAt : undefined,
+            );
+            if (
+                containerToReturn.result &&
+                containerToReturn.updateAvailable !== true
+            ) {
+                delete containerToReturn.result.preloaded;
+            }
+            const preloadedToInsert =
+                containerToReturn.updateAvailable === true
+                    ? (containerToReturn.result?.preloaded ?? null)
+                    : null;
+
             db.insert(schema.containerResultsHistory)
                 .values({
                     containerId: containerToReturn.id,
                     tag: containerToReturn.result?.tag,
                     digest: containerToReturn.result?.digest,
                     created: containerToReturn.result?.created,
+                    detectedAt: containerToReturn.result?.detectedAt,
                     version: containerToReturn.result?.version,
                     link: containerToReturn.result?.link,
                     candidates: containerToReturn.result?.candidates,
+                    preloaded: preloadedToInsert,
                     updateAvailable: containerToReturn.updateAvailable,
                     updateKind: containerToReturn.updateKind?.kind,
                     localValue: containerToReturn.updateKind?.localValue,
@@ -685,5 +793,71 @@ export function unsnoozeContainer(id: string): Container {
         throw new Error(`Container ${id} not found`);
     }
     emitContainerUpdated(updatedContainer);
+    return updatedContainer;
+}
+
+/**
+ * Persist the preloaded flag on the latest container result history row when it
+ * still matches the expected target (tag/digest) and has no error.
+ * Safe no-op when containerId is missing or the database is not initialized.
+ */
+export function markContainerPreloaded(
+    containerId: string | undefined,
+    expectedResult: { tag?: string; digest?: string },
+    preloaded = true,
+): Container | undefined {
+    if (!containerId) {
+        return undefined;
+    }
+
+    let db;
+    try {
+        db = getDb();
+    } catch {
+        return undefined;
+    }
+
+    const latestHistory = db
+        .select()
+        .from(schema.containerResultsHistory)
+        .where(eq(schema.containerResultsHistory.containerId, containerId))
+        .orderBy(desc(schema.containerResultsHistory.id))
+        .limit(1)
+        .get();
+
+    if (!latestHistory) {
+        return undefined;
+    }
+
+    if (
+        latestHistory.errorMessage !== null &&
+        latestHistory.errorMessage !== undefined
+    ) {
+        return undefined;
+    }
+
+    if (
+        (latestHistory.tag ?? null) !== (expectedResult.tag ?? null) ||
+        (latestHistory.digest ?? null) !== (expectedResult.digest ?? null)
+    ) {
+        return undefined;
+    }
+
+    const previousPreloaded = Boolean(latestHistory.preloaded);
+    const nextPreloaded = Boolean(preloaded);
+    if (previousPreloaded === nextPreloaded) {
+        return getContainer(containerId);
+    }
+
+    const previousContainer = getContainer(containerId);
+    db.update(schema.containerResultsHistory)
+        .set({ preloaded: nextPreloaded })
+        .where(eq(schema.containerResultsHistory.id, latestHistory.id))
+        .run();
+
+    const updatedContainer = getContainer(containerId);
+    if (updatedContainer) {
+        emitContainerUpdated(updatedContainer, previousContainer);
+    }
     return updatedContainer;
 }
